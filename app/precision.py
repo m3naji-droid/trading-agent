@@ -26,7 +26,8 @@ log = logging.getLogger("precision")
 SESSIONS = {"asia": "🌏 آسيا", "europe": "🇪🇺 أوروبا", "us": "🇺🇸 أمريكا", "late": "🌙 آخر الليل", "weekend": "🏖️ عطلة الأسبوع"}
 STRATS = ['momentum_breakout', 'trend_pullback', 'mean_reversion', 'smc_reversal', 'liquidation_hunt', 'funding_extreme',
           'btc_shadow', 'rs_rotation', 'squeeze_breakout', 'mtf_confluence', 'divergence', 'session_breakout',
-          'donchian_turtle', 'rsi2_pullback', 'vwap_reclaim', 'supertrend_adx', 'level_retest', 'breakout_retest']
+          'donchian_turtle', 'rsi2_pullback', 'vwap_reclaim', 'supertrend_adx', 'level_retest', 'breakout_retest',
+          'tsmom_daily', 'donchian_daily']
 META_KEYS = ["cons", "conflict", "mtf", "top", "crowd", "top_chg", "magnet", "macro", "rot", "smart", "fng"]
 N_FEATS = 21
 
@@ -198,12 +199,15 @@ class Precision:
         st = memory.kv_get("precision", {}) or {}
         self.model_info = st.get("model_info", {"status": "learning"})
         self.model = GBM.from_json(st["model"]) if st.get("model") else None
+        if self.model is not None and len(self.model.edges) != len(FEATURE_AR):  # تغيّر شكل البيانات => إعادة تدريب
+            self.model, st["last_train"] = None, 0
         self.cal = st.get("cal", {})
         self.cons = st.get("cons", {})
         self.sess = st.get("sess", {})
         self.drift = st.get("drift", {})       # strategy -> {s, n, until, mu0, alarms}
         self.drift_events = st.get("drift_events", [])
         self.mem = st.get("mem", {"on": True})
+        self.filters = st.get("filters", {})
         self.last_train = st.get("last_train", 0)
         self.lock = threading.Lock()
 
@@ -212,7 +216,8 @@ class Precision:
             memory.kv_set("precision", _jsonable({
                 "model_info": self.model_info, "model": self.model.to_json() if self.model else None,
                 "cal": self.cal, "cons": self.cons, "sess": self.sess, "drift": self.drift,
-                "drift_events": self.drift_events[-30:], "last_train": self.last_train, "mem": self.mem}))
+                "drift_events": self.drift_events[-30:], "last_train": self.last_train, "mem": self.mem,
+                "filters": self.filters}))
 
     # ----------------------------------------------------------------- البيانات
     @staticmethod
@@ -248,6 +253,8 @@ class Precision:
         self._sessions([x for x in rows if x["market"] != "history"] or rows, rows)
         self._audit_memory([x for x in rows if x["market"] == "shadow" and "mem" in x["meta"]
                             and x["ts"] >= time.time() - 30 * 86400])
+        self._audit_filters([x for x in rows if x["market"] == "shadow" and "blk" in x["meta"]
+                             and x["ts"] >= time.time() - 60 * 86400])
         self.last_train = time.time()
         self.save()
 
@@ -311,6 +318,36 @@ class Precision:
         if len(v) >= 40 and len(a) >= 40 and m["veto_r"] >= m["ok_r"] - 0.05:
             m["on"] = False  # المرفوضة لم تكن أسوأ => الفلتر يضيّع فرصاً بلا فائدة
         self.mem = m
+
+    # ----------------------------------------------------------------- اختبار كل قاعدة قبل الثقة بها
+    FILTERS = {"council": "🏛️ مجلس الوكلاء", "trend": "🧭 فلتر الاتجاه", "cost": "💸 فلتر التكاليف",
+               "mem": "🧠 فلتر الذاكرة", "conf": "📉 حد الثقة", "gate": "🛡️ بوابة الاعتماد", "darwin": "🧬 فلتر داروين"}
+    AUTO_OFF = ("council", "trend", "cost", "mem")  # القواعد التي تُعطَّل تلقائياً إن ثبت ضررها
+
+    def _audit_filters(self, rows):
+        """
+        كل فرصة تُتابَع ظلياً حتى نهايتها، ومعها قائمة القواعد التي كانت ستمنعها.
+        قاعدة نافعة: الفرص التي تمنعها أسوأ من التي تسمح بها. قاعدة ضارة: تمنع فرصاً بنفس الجودة أو أفضل.
+        """
+        out = {}
+        for f in self.FILTERS:
+            b = [x["r"] for x in rows if f in x["meta"]["blk"]]
+            a = [x["r"] for x in rows if f not in x["meta"]["blk"]]
+            d = {"blocked_n": len(b), "passed_n": len(a), "blocked_r": float(np.mean(b)) if b else None,
+                 "passed_r": float(np.mean(a)) if a else None, "on": True, "verdict": "learning"}
+            if len(b) >= 60 and len(a) >= 60:
+                diff = d["passed_r"] - d["blocked_r"]
+                se = math.sqrt(np.var(b, ddof=1) / len(b) + np.var(a, ddof=1) / len(a)) or 1.0
+                t = diff / se
+                d["t"] = float(t)
+                d["verdict"] = "useful" if t >= 2 else "harmful" if t <= -2 else "neutral"
+                if f in self.AUTO_OFF and d["verdict"] == "harmful":
+                    d["on"] = False
+            out[f] = d
+        self.filters = out
+
+    def filter_on(self, f):
+        return (self.filters.get(f) or {}).get("on", True)
 
     def memory_veto_on(self):
         return (getattr(self, "mem", None) or {}).get("on", True)
@@ -443,7 +480,7 @@ class Precision:
         return bool(d and d.get("until", 0) > time.time())
 
     def summary(self):
-        return {"mem": self.mem, "model": self.model_info, "cal": {k: v for k, v in self.cal.items() if k not in ("xs", "ys")},
+        return {"mem": self.mem, "filters": self.filters, "filter_names": self.FILTERS, "model": self.model_info, "cal": {k: v for k, v in self.cal.items() if k not in ("xs", "ys")},
                 "cons": self.cons, "sess": self.sess, "sess_names": SESSIONS, "now_sess": session_of(time.time()),
                 "drift": {k: {"s": round(v["s"], 2), "until": v["until"], "alarms": v["alarms"]}
                           for k, v in self.drift.items() if v.get("until", 0) > time.time() or v.get("s", 0) > self.H * 0.4},

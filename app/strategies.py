@@ -480,6 +480,50 @@ def breakout_retest(ctx):
     return None
 
 
+# ---------------------------------------------------------------- 19) زخم السلسلة الزمنية (يومي)
+def tsmom_daily(ctx):
+    """
+    Time-series momentum: من أكثر الظواهر توثيقاً في الأبحاث (الأسهم والسلع والعملات الرقمية):
+    ما صعد في آخر شهر يميل للاستمرار. الاتجاه من اليومي، والدخول عند عودة السعر فوق متوسط 20 ساعة بعد تصحيح.
+    """
+    d = ctx.get("ttf")
+    if d is None or len(d) < 60:
+        return None
+    df = ctx["df"]
+    l, p = df.iloc[-1], df.iloc[-2]
+    dl = d.iloc[-1]
+    ret20 = dl["close"] / d["close"].iloc[-21] - 1
+    a = l["atr"]
+    thr = 0.03 if _relax(ctx) else 0.05
+    up = ret20 > thr and dl["close"] > dl["ema50"] and dl["ema20"] > dl["ema50"]
+    dn = ret20 < -thr and dl["close"] < dl["ema50"] and dl["ema20"] < dl["ema50"]
+    if up and p["close"] < p["ema20"] and l["close"] > l["ema20"]:
+        return _mk("tsmom_daily", "long", l["close"], a, 2.5, 3.0, 0.58,
+                   [f"زخم شهري صاعد ({ret20:+.0%} في 20 يوماً)", "اليومي فوق متوسطاته", "عودة فوق متوسط 20 ساعة بعد تصحيح"])
+    if dn and p["close"] > p["ema20"] and l["close"] < l["ema20"]:
+        return _mk("tsmom_daily", "short", l["close"], a, 2.5, 3.0, 0.58,
+                   [f"زخم شهري هابط ({ret20:+.0%} في 20 يوماً)", "اليومي تحت متوسطاته", "عودة تحت متوسط 20 ساعة بعد ارتداد"])
+    return None
+
+
+# ---------------------------------------------------------------- 20) اختراق 20 يوماً
+def donchian_daily(ctx):
+    """اختراق أعلى/أدنى سعر في 20 يوماً (قاعدة السلاحف الأصلية على الإطار اليومي) مع حجم تداول داعم."""
+    d = ctx.get("ttf")
+    if d is None or len(d) < 25:
+        return None
+    df = ctx["df"]
+    l, p = df.iloc[-1], df.iloc[-2]
+    hi, lo = float(d["high"].iloc[-20:].max()), float(d["low"].iloc[-20:].min())
+    a = l["atr"]
+    vz = l.get("vol_z", 0) or 0
+    if p["close"] <= hi < l["close"] and (vz > 0.5 or _relax(ctx)):
+        return _mk("donchian_daily", "long", l["close"], a, 2.5, 3.0, 0.57, ["اختراق أعلى سعر في 20 يوماً", "حجم تداول داعم"])
+    if p["close"] >= lo > l["close"] and (vz > 0.5 or _relax(ctx)):
+        return _mk("donchian_daily", "short", l["close"], a, 2.5, 3.0, 0.57, ["كسر أدنى سعر في 20 يوماً", "حجم تداول داعم"])
+    return None
+
+
 ORIGINAL = ["momentum_breakout", "trend_pullback", "mean_reversion", "smc_reversal"]
 STRATEGIES = {
     "momentum_breakout": momentum_breakout,
@@ -500,6 +544,8 @@ STRATEGIES = {
     "supertrend_adx": supertrend_adx,
     "level_retest": level_retest,
     "breakout_retest": breakout_retest,
+    "tsmom_daily": tsmom_daily,
+    "donchian_daily": donchian_daily,
 }
 
 STRATEGY_AR = {
@@ -521,6 +567,8 @@ STRATEGY_AR = {
     "supertrend_adx": "الترند الخارق",
     "level_retest": "اختبار مستوى الأمس",
     "breakout_retest": "الاختراق ثم إعادة الاختبار",
+    "tsmom_daily": "زخم الشهر (يومي)",
+    "donchian_daily": "اختراق 20 يوماً",
 }
 
 

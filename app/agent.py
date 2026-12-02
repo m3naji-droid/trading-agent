@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 REPORT_HOUR_UTC = 5  # 8 صباحاً بتوقيت البحرين
 
 log = logging.getLogger("agent")
-CANDLE = 900          # إطار شموع الدخول (15 دقيقة)
+CANDLE = {"15m": 900, "1h": 3600}.get(settings.entry_tf, 3600)  # إطار شموع الدخول (نفس إطار الاختبار التاريخي)
 FRESH_WINDOW = 150    # يُسمح بالدخول فقط خلال أول دقيقتين ونصف بعد إغلاق الشمعة
 EXIT_AR = {"guard": "حارس الأرباح", "giveback": "قاعدة إرجاع الربح", "breakeven": "وقف التعادل بعد ربح جزئي",
            "exchange_target": "هدف المنصة", "stop": "وقف الخسارة", "trailing": "الوقف المتحرك", "target": "الهدف", "timeout": "انتهاء المدة",
@@ -323,7 +323,8 @@ class Agent:
         df15, h1 = df15.iloc[:-1], h1.iloc[:-1]  # الشموع المغلقة فقط
 
         base = sym.split("/")[0]
-        h4 = await self.get_h4(sym)
+        hourly = settings.entry_tf == "1h"
+        h4 = await self.get_tf(sym, "1d", 3 * 3600, 200) if hourly else await self.get_h4(sym)
         btc15 = self._btc15
         liq = self.liq.recent(sym)
 
@@ -336,10 +337,11 @@ class Agent:
                 e15 = add_btc_link(e15, btc15)
             e15 = add_rs(e15, self.rs_rank.get(base))
             e15 = add_funding(e15, self.funding.get(sym), self.oi.get(sym)).reset_index(drop=True)
-            self._closes1h[base] = e1.set_index("ts")["close"].iloc[-200:]
-            reg = detect_regime(e1)
+            self._closes1h[base] = (e15 if hourly else e1).set_index("ts")["close"].iloc[-200:]
+            reg = detect_regime(e15 if hourly else e1)  # كما في دراسة السنتين: حالة السوق من إطار الدخول
+            trend_df = e1 if hourly else h4  # اتجاه 4 ساعات لفلتر الاتجاه
             ctx = {"df": e15, "htf": e1, "ttf": h4, "regime": reg, "smc": smc_mod.analyze(e15), "flow": None,
-                   "base": base, "liq": liq, "mtf": mtf_dir(h4) if h4 is not None else 0}
+                   "base": base, "liq": liq, "mtf": mtf_dir(trend_df) if trend_df is not None else 0}
             self._lastbars[sym] = e15.iloc[-2:].copy()
             strict = run_all(ctx)
             got = {x.strategy for x in strict}
@@ -429,6 +431,17 @@ class Agent:
             if not allowed and not self.precision.memory_veto_on():
                 allowed, why = True, why + " — لكن فلتر الذاكرة لم يثبت فائدته فتم تجاوزه"
             cn = deliberate(sig, ctx, conf, self.risk, pstats, self.mood, sym.split("/")[0])
+            # 🔬 لكل فرصة: أي القواعد كانت ستمنعها؟ (الصفقة الظلية تكشف لاحقاً هل المنع كان صحيحاً)
+            trend_blk = (sig.side == "long" and (self._btc_mtf == -1 or ctx.get("mtf") == -1)) or \
+                        (sig.side == "short" and self._btc_mtf == 1 and ctx.get("mtf") == 1)
+            g_ = self.darwin.champion(sig.strategy)
+            dist_ = abs(sig.entry - sig.stop) * g_["stop"]
+            cost_ = 2 * (settings.fee_rate + settings.slippage) * sig.entry / dist_ if dist_ else 1.0
+            meta["blk"] = [k for k, v in {"conf": conf < settings.min_confidence, "mem": meta["mem"] == 0,
+                                          "council": not cn["approved"], "trend": trend_blk,
+                                          "cost": cost_ > settings.max_cost_r,
+                                          "gate": self.gate_status(sig.strategy, self.is_meme(sym)) != "approved",
+                                          "darwin": not accepts(g_, metrics(ctx, sig))}.items() if v]
             self._open_shadow(sym, ctx, sig, feats, cn, meta=meta)
             self.analysis[sym]["last_decision"] = {"strategy": STRATEGY_AR[sig.strategy], "side": sig.side,
                                                    "conf": round(conf, 2), "memory": why, "allowed": allowed,
@@ -454,8 +467,7 @@ class Agent:
                 continue
             if conf >= settings.min_confidence and sym not in open_syms:
                 fx = None
-                if (sig.side == "long" and (self._btc_mtf == -1 or ctx.get("mtf") == -1)) or \
-                        (sig.side == "short" and self._btc_mtf == 1 and ctx.get("mtf") == 1):
+                if trend_blk and self.precision.filter_on("trend"):
                     fx = ("trend", f"🧭 تجاوز {'شراء' if sig.side == 'long' else 'بيع'} {sym}: عكس اتجاه 4 ساعات "
                                    f"{'للبيتكوين' if self._btc_mtf == (-1 if sig.side == 'long' else 1) else 'للعملة'}")
                 elif self.precision.drift_blocked(sig.strategy):
@@ -485,7 +497,7 @@ class Agent:
                                 f"🧬 فلتر داروين تجاوز {sym} ({STRATEGY_AR[sig.strategy]}): الإشارة لا تحقق شروط الدخول المتطورة")
                 continue
             if conf >= settings.min_confidence and sym not in open_syms:
-                if not cn["approved"]:
+                if not cn["approved"] and self.precision.filter_on("council"):
                     self._block("council")
                     no = [v for v in cn["votes"] if not v["vote"]]
                     key = f"council_{sym}_{sig.strategy}"
@@ -637,7 +649,7 @@ class Agent:
         if not sz:
             return
         cost_r = 2 * (fee_for(market) + settings.slippage) * price / dist if dist else 1.0
-        if cost_r > settings.max_cost_r:  # 💸 الوقف قريب جداً: العمولة وحدها تأكل جزءاً كبيراً من المخاطرة
+        if cost_r > settings.max_cost_r and self.precision.filter_on("cost"):  # 💸 الوقف قريب جداً: العمولة وحدها تأكل جزءاً كبيراً من المخاطرة
             self._block("cost")
             self._throttled(f"cost_{sym}", 3600, f"💸 تجاوز {sym}: التكاليف {cost_r:.0%} من المخاطرة ({market}) — أكثر من المسموح")
             return
@@ -1473,6 +1485,21 @@ class Agent:
             await asyncio.sleep(60)
 
     # ================================================================ بيانات مشتركة
+    async def get_tf(self, sym, tf, ttl, n):
+        """شموع مغلقة مُحسّنة لإطار معيّن مع تخزين مؤقت."""
+        key = (sym, tf)
+        t, df = self._tfc.get(key, (0, None)) if hasattr(self, "_tfc") else (0, None)
+        if not hasattr(self, "_tfc"):
+            self._tfc = {}
+        if time.time() - t > ttl or df is None:
+            try:
+                raw = await ohlcv_df(self.spot, sym, tf, n)
+                df = await asyncio.to_thread(lambda: enrich(raw.iloc[:-1]).dropna().reset_index(drop=True))
+                self._tfc[key] = (time.time(), df)
+            except Exception:
+                pass
+        return df
+
     async def get_h4(self, sym):
         t, df = self._h4.get(sym, (0, None))
         if time.time() - t > 900 or df is None:

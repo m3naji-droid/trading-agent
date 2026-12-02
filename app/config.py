@@ -78,8 +78,9 @@ class Settings:
     data_dir: str = os.getenv("DATA_DIR", "data")
 
     timeframes: tuple = ("15m", "1h", "4h", "1d")
-    entry_tf: str = "15m"
-    trend_tf: str = "1h"
+    # نفس الإطار الذي يُختبر عليه في دراسة السنتين: دخول على الساعة، اتجاه 4 ساعات، سياق يومي
+    entry_tf: str = os.getenv("ENTRY_TF", "1h")
+    trend_tf: str = os.getenv("TREND_TF", "4h")
 
 
 settings = Settings()
