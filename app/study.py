@@ -38,7 +38,7 @@ MAX_BARS = 48              # أقصى مدة صفقة في المحاكاة (48 
 
 # شروط اعتماد الاستراتيجية
 GATE_MIN_N, GATE_MIN_AVG, GATE_MIN_PF = 20, 0.05, 1.1
-LIVE_MIN_N, LIVE_MIN_AVG = 40, 0.10
+LIVE_MIN_N, LIVE_MIN_AVG, LIVE_MIN_T = 150, 0.10, 2.0  # 40 صفقة لا تفرّق بين الحظ والمهارة
 SUSPEND_N, SUSPEND_AVG = 15, -0.15
 
 
@@ -252,7 +252,9 @@ def compute_gate(agg, old=None):
         else:
             st, why = "rejected", f"فشلت في المستقبل المخفي ({te['avg_r']:+.2f}R) — تبقى للتعلم فقط"
         if prev.get("status") == "approved" and prev.get("source") == "live" and st != "approved":
-            st, why = "approved", prev["reason"]  # من أثبت نفسه حياً يبقى
+            st, why = "approved", prev["reason"]  # من أثبت نفسه حياً يبقى (live_redemption يراجعه بالقاعدة الصارمة)
+            gate[s] = {"status": st, "reason": why, "train": tr, "test": te, "source": "live", "ts": time.time()}
+            continue
         gate[s] = {"status": st, "reason": why, "train": tr, "test": te, "source": "history", "ts": time.time()}
     return gate
 
@@ -272,18 +274,54 @@ def apply_recent(gate, agg_recent):
     return changes
 
 
-def live_redemption(gate, mode):
-    """استراتيجية غير معتمدة تثبت نفسها في الصفقات التجريبية الحية => تُعتمد."""
-    changes = []
+def _live_evidence(mode):
+    """أدلة حية لكل استراتيجية: الصفقات الظلية (نفس شروط الوكيل الرئيسي) + الحقيقية. المستكشف للتعلم فقط."""
     with memory._conn() as c:
-        rows = c.execute("SELECT strategy, market, COUNT(*) n, AVG(r_mult) a FROM trades WHERE shadow=1 "
-                         "AND market IN ('shadow','explore') AND mode=? AND closed>? GROUP BY strategy, market "
-                         "ORDER BY n DESC", (mode, time.time() - 30 * 86400)).fetchall()
+        rows = c.execute("SELECT strategy, COUNT(*) n, AVG(MAX(-3, MIN(6, r_mult))) a, "
+                         "AVG(MAX(-3, MIN(6, r_mult)) * MAX(-3, MIN(6, r_mult))) a2 FROM trades "
+                         "WHERE closed>? AND r_mult IS NOT NULL AND market IN ('shadow','spot','futures') "
+                         "GROUP BY strategy", (time.time() - 60 * 86400,)).fetchall()
+    out = {}
     for r in rows:
-        g = gate.get(r["strategy"])
-        if g and g["status"] in ("testing", "rejected") and r["n"] >= LIVE_MIN_N and (r["a"] or 0) >= LIVE_MIN_AVG:
-            g.update(status="approved", source="live",
-                     reason=f"أثبتت نفسها {'مع المستكشف' if r['market'] == 'explore' else 'في التداول التجريبي الحي'} "
-                            f"({r['a']:+.2f}R على {r['n']} صفقة)")
-            changes.append(r["strategy"])
+        n, a = r["n"], r["a"] or 0.0
+        sd = max(0.3, (max(0.0, (r["a2"] or 0) - a * a) * n / max(1, n - 1)) ** 0.5)
+        out[r["strategy"]] = {"n": n, "avg": a, "t": a / (sd / n ** 0.5) if n > 1 else 0.0}
+    return out
+
+
+def _combined(g, ev):
+    """يجمع دليل السنتين (بنصف وزن) مع الدليل الحي — لا يمحو أحدهما الآخر."""
+    te = g.get("test") or {}
+    tn, ta = te.get("n") or 0, te.get("avg_r") or 0.0
+    return (0.5 * tn * ta + ev["n"] * ev["avg"]) / (0.5 * tn + ev["n"]) if (tn or ev["n"]) else 0.0
+
+
+def live_redemption(gate, mode):
+    """
+    استراتيجية فشلت تاريخياً لا تُعتمد إلا بدليل حي قوي: 150 صفقة على الأقل، متوسط +0.10R، ثقة إحصائية (t≥2)،
+    والمتوسط المشترك مع اختبار السنتين موجب. وأي استراتيجية اعتُمدت سابقاً بالقاعدة القديمة الضعيفة تُراجع.
+    """
+    changes = []
+    ev = _live_evidence(mode)
+    for s, g in gate.items():
+        e = ev.get(s, {"n": 0, "avg": 0.0, "t": 0.0})
+        strong = e["n"] >= LIVE_MIN_N and e["avg"] >= LIVE_MIN_AVG and e["t"] >= LIVE_MIN_T
+        prob = strong and _combined(g, e) < 0.05  # الحي قوي لكن السنتين سالبة => اعتماد تحت المراقبة بنصف الحجم
+        if strong and g.get("probation") != prob and g["status"] == "approved":
+            g["probation"] = prob
+            g["reason"] = (f"معتمدة بدليل حي ({e['avg']:+.2f}R على {e['n']} صفقة)"
+                           + (" — تحت المراقبة بنصف الحجم لأن نتيجة السنتين سالبة" if prob else ""))
+        if g["status"] in ("testing", "rejected") and strong:
+            g.update(status="approved", source="live", probation=prob,
+                     reason=f"أثبتت نفسها حياً بدليل قوي ({e['avg']:+.2f}R على {e['n']} صفقة)"
+                            + (" — تحت المراقبة بنصف الحجم لأن نتيجة السنتين سالبة" if prob else ""))
+            changes.append((s, "approved"))
+        elif g["status"] == "approved" and g.get("source") == "live" and not strong:
+            g.update(status="rejected" if (g.get("test") or {}).get("avg_r", 0) < 0 else "testing", source="history", probation=False,
+                     reason=f"سُحب الاعتماد: الدليل الحي غير كافٍ ({e['avg']:+.2f}R على {e['n']} صفقة، "
+                            f"المطلوب {LIVE_MIN_N}+ صفقة بثقة إحصائية) ونتيجة السنتين سالبة")
+            changes.append((s, "revoked"))
+        elif g["status"] == "approved" and e["n"] >= 20 and e["avg"] <= -0.3 and e["t"] <= -2:
+            g.update(status="suspended", reason=f"تخسر بوضوح حياً ({e['avg']:+.2f}R على {e['n']} صفقة) — معلّقة")
+            changes.append((s, "suspended"))
     return changes

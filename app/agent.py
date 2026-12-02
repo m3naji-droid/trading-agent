@@ -32,6 +32,8 @@ from .evidence import SmartMoney
 from .precision import Precision, session_of
 from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
+from .exitaudit import ExitAudit, RULES as EXIT_RULES
+from .config import fee_for
 from .macro import Rotation
 from .orderflow import LiquidationTracker, snapshot
 from .learner import Learner, simulate_trade
@@ -46,7 +48,12 @@ CANDLE = 900          # إطار شموع الدخول (15 دقيقة)
 FRESH_WINDOW = 150    # يُسمح بالدخول فقط خلال أول دقيقتين ونصف بعد إغلاق الشمعة
 EXIT_AR = {"guard": "حارس الأرباح", "giveback": "قاعدة إرجاع الربح", "breakeven": "وقف التعادل بعد ربح جزئي",
            "exchange_target": "هدف المنصة", "stop": "وقف الخسارة", "trailing": "الوقف المتحرك", "target": "الهدف", "timeout": "انتهاء المدة",
-           "kill": "مفتاح الطوارئ", "regime": "تغيّر حالة السوق", "exchange_stop": "وقف المنصة"}
+           "kill": "مفتاح الطوارئ", "regime": "تغيّر حالة السوق", "exchange_stop": "وقف المنصة",
+           "emergency": "إغلاق طارئ (الخسارة تجاوزت الحد)", "protect": "إغلاق احترازي (لا وقف على المنصة)"}
+# عملات ميمية: سيولة ضعيفة وقفزات عنيفة => Spot فقط، لا عقود ولا بيع على المكشوف
+MEME_BASES = {"TRUMP", "MELANIA", "WLFI", "PEPE", "SHIB", "BONK", "WIF", "FLOKI", "PENGU", "FARTCOIN", "MEME", "TURBO",
+              "POPCAT", "NEIRO", "BOME", "PNUT", "MOODENG", "SPX", "GOAT", "ACT", "BRETT", "MEW", "DOGS", "NOT", "BABYDOGE",
+              "1000PEPE", "1000SHIB", "1000BONK", "1000FLOKI", "CHEEMS", "BROCCOLI", "MUBARAK", "TST", "PUMP"}
 
 
 def mtf_dir(h4):
@@ -91,6 +98,10 @@ class Agent:
         self.smart = SmartMoney()
         self.precision = Precision()
         self.autopsy = Autopsy()
+        self.exit_audit = ExitAudit()
+        self._btc_mtf = 0
+        self._closed_ids = set()
+        self._last_protect = 0
         self.positioning = Positioning()
         self.rotation = Rotation(memory)
         self.mood.onchain = self.onchain
@@ -240,6 +251,9 @@ class Agent:
                 rec.append(pos)
         if rec:
             await self._rebase_equity(rec)
+        if self.mode != "paper" and time.time() - self._last_protect > 50:
+            self._last_protect = time.time()
+            await self.protect()
 
         self.equity = await self.broker.equity(self.prices)
         if time.time() - self._last_equity_rec > 300:
@@ -331,6 +345,8 @@ class Agent:
             got = {x.strategy for x in strict}
             near = [x for x in run_all({**ctx, "relax": True}) if x.strategy not in got]
             ctx["near_sides"] = [x.side for x in near]
+            if sym == "BTC/USDT":
+                self._btc_mtf = ctx.get("mtf", 0)
             return ctx, strict, near
 
         ctx, sigs, near = await asyncio.to_thread(compute)
@@ -438,7 +454,11 @@ class Agent:
                 continue
             if conf >= settings.min_confidence and sym not in open_syms:
                 fx = None
-                if self.precision.drift_blocked(sig.strategy):
+                if (sig.side == "long" and (self._btc_mtf == -1 or ctx.get("mtf") == -1)) or \
+                        (sig.side == "short" and self._btc_mtf == 1 and ctx.get("mtf") == 1):
+                    fx = ("trend", f"🧭 تجاوز {'شراء' if sig.side == 'long' else 'بيع'} {sym}: عكس اتجاه 4 ساعات "
+                                   f"{'للبيتكوين' if self._btc_mtf == (-1 if sig.side == 'long' else 1) else 'للعملة'}")
+                elif self.precision.drift_blocked(sig.strategy):
                     fx = ("drift", f"🚨 {STRATEGY_AR[sig.strategy]} تحت الإنذار المبكر (أداء متدهور) — لا مال حقيقي 48 ساعة")
                 elif self.autopsy.has_fix(sig.strategy, "against_trend") and meta["mtf"] == -1:
                     fx = ("mtf", f"🧭 تجاوز {sym}: {STRATEGY_AR[sig.strategy]} تعاكس اتجاه 4 ساعات (علاج تلقائي من تشريح الخسائر)")
@@ -478,10 +498,11 @@ class Agent:
 
         if time.time() - self._last_gate_check > 3600:
             self._last_gate_check = time.time()
-            for st_ in study.live_redemption(self.gate, self.mode):
-                memory.log_event(f"🛡️ اعتماد «{STRATEGY_AR[st_]}»: أثبتت نفسها في التداول التجريبي الحي", "learn")
-                notify.send("🛡️ استراتيجية جديدة معتمدة", f"«{STRATEGY_AR[st_]}» أثبتت نفسها حياً وصار الوكيل يتداول بها.",
-                            tags=["shield"])
+            for st_, what in study.live_redemption(self.gate, self.mode):
+                g_ = self.gate[st_]
+                memory.log_event(f"🛡️ «{STRATEGY_AR[st_]}»: {g_['reason']}", "learn")
+                if what == "approved":
+                    notify.send("🛡️ استراتيجية جديدة معتمدة", f"«{STRATEGY_AR[st_]}» أثبتت نفسها حياً بدليل قوي.", tags=["shield"])
             memory.kv_set("gate", self.gate)
         if (not self.running or self.risk.frozen or self.market_risk_off or self.pretrain_status == "pending"
                 or self.mood.blackout()):
@@ -579,7 +600,8 @@ class Agent:
         sig.entry, sig.stop, sig.target = price, price - d * dist, price + d * dist * rr0 * genome["rr"]
         open_notional = sum(p["notional"] for p in self.broker.positions.values())
         meme = self.is_meme(sym)
-        spot_only = not has_futures(self.fut, sym) or self.futures_empty()
+        base_ = sym.split("/")[0]
+        spot_only = not has_futures(self.fut, sym) or self.futures_empty() or meme or base_ in MEME_BASES
         if self.mode == "testnet":  # بعض العملات غير موجودة في الحساب التجريبي
             bm, fm = getattr(self.broker.spot, "markets", None) or {}, getattr(self.broker.fut, "markets", None) or {}
             if bm and sym not in bm:
@@ -588,6 +610,9 @@ class Agent:
             if fm and fut_symbol(sym) not in fm:
                 spot_only = True
         emult, enote = self.edge_multiplier(sig.strategy, ctx["regime"]["regime"])
+        if (self.gate.get(sig.strategy) or {}).get("probation"):
+            emult *= 0.5
+            enote = (enote + " · " if enote else "") + "🔬 استراتيجية تحت المراقبة: نصف الحجم"
         sf = self.safe_factor()
         mx = getattr(self.mood, "macro", None) or {}
         if mx.get("extreme"):
@@ -610,6 +635,11 @@ class Agent:
             market = "futures" if (sig.side == "short" or sz["leverage"] > 1 or conf >= 0.72) else "spot"
         market, sz = self._fit_min_notional(sym, market, sig, sz, price, meme)
         if not sz:
+            return
+        cost_r = 2 * (fee_for(market) + settings.slippage) * price / dist if dist else 1.0
+        if cost_r > settings.max_cost_r:  # 💸 الوقف قريب جداً: العمولة وحدها تأكل جزءاً كبيراً من المخاطرة
+            self._block("cost")
+            self._throttled(f"cost_{sym}", 3600, f"💸 تجاوز {sym}: التكاليف {cost_r:.0%} من المخاطرة ({market}) — أكثر من المسموح")
             return
         pos = {"symbol": sym, "market": market, "side": sig.side, "qty": sz["qty"], "leverage": sz["leverage"],
                "stop": sig.stop, "init_stop": sig.stop, "target": sig.target, "atr": atr,
@@ -712,7 +742,8 @@ class Agent:
                 "slots": "📦 كل خانات الصفقات ممتلئة", "min_notional": "💡 الحد الأدنى لـ Binance يتطلب مخاطرة أكبر",
                 "confidence": "📉 ثقة أقل من المطلوب", "unlock": "🔓 فتح عملات قريب (حماية)",
                 "drift": "🚨 استراتيجية تحت الإنذار المبكر", "mtf": "🧭 عكس اتجاه 4 ساعات (علاج تلقائي)",
-                "volconfirm": "💥 اختراق بلا حجم كافٍ (علاج تلقائي)"}
+                "volconfirm": "💥 اختراق بلا حجم كافٍ (علاج تلقائي)",
+                "trend": "🧭 عكس اتجاه السوق (4 ساعات)", "cost": "💸 التكاليف تأكل الربح (وقف قريب جداً)"}
 
     def why_not(self):
         items = []
@@ -852,7 +883,7 @@ class Agent:
         if exits.tp1_on(g) and not pos.get("partial") and risk and ((p - pos["entry"]) if long else (pos["entry"] - p)) >= g["tp1"] * risk:
             if await self._partial(pos, p, g["tp1"]):
                 return
-        if gain >= g["be"] * risk:  # وقف متحرك وفق جينات داروين
+        if gain >= g["be"] * risk and (self.exit_audit.on("trailing") or pos.get("partial")):  # وقف متحرك وفق جينات داروين
             trail = g["trail"] * atr * (0.67 if gain >= 2 * risk else 1.0)
             ns = max(pos["entry"], pos["best"] - trail) if long else min(pos["entry"], pos["best"] + trail)
             step = 0.1 * atr if paper else 0.25 * atr  # على المنصة: تحديث أقل تكراراً لتجنب إغراق Binance بالأوامر
@@ -870,12 +901,12 @@ class Agent:
             d = 1 if long else -1
             r_close = (bar["close"] - pos["entry"]) * d / risk
             peak = gain / risk
-            if exits.gb_on(g) and peak >= exits.GB_ARM_R and r_close < peak * (1 - g["gb"]):
+            if exits.gb_on(g) and self.exit_audit.on("giveback") and peak >= exits.GB_ARM_R and r_close < peak * (1 - g["gb"]):
                 memory.log_event(f"📉 {pos['symbol']}: أعادت الصفقة أكثر من {g['gb']:.0%} من أعلى ربح "
                                  f"(+{peak:.2f}R ← {r_close:+.2f}R) — إغلاق لحماية الباقي", "trade")
                 await self._close(pos, p, "giveback")
                 return
-            if exits.pg_on(g) and peak >= g["pg"] and r_close > exits.PG_FLOOR:
+            if exits.pg_on(g) and self.exit_audit.on("guard") and peak >= g["pg"] and r_close > exits.PG_FLOOR:
                 try:
                     flow = await snapshot(self.spot, self.fut, pos["symbol"], p, self.liq)
                 except Exception:
@@ -888,11 +919,12 @@ class Agent:
                     return
         # خروج زمني ذكي: 3 أيام بدون تقدم
         r_now = ((p - pos["entry"]) if long else (pos["entry"] - p)) / risk if risk else 0
-        if time.time() - pos["opened"] > 72 * 3600 and r_now < 0.5:
+        if time.time() - pos["opened"] > 72 * 3600 and r_now < 0.5 and self.exit_audit.on("timeout"):
             await self._close(pos, p, "timeout")
             return
         reg = self.analysis.get(pos["symbol"], {}).get("regime")
-        if (long and reg == TREND_DOWN or not long and reg == TREND_UP or reg == HIGH_RISK) and r_now > 0.3:
+        if (long and reg == TREND_DOWN or not long and reg == TREND_UP or reg == HIGH_RISK) and r_now > 0.3 \
+                and self.exit_audit.on("regime"):
             await self._close(pos, p, "regime")
 
     async def _partial(self, pos, price, tp1):
@@ -925,11 +957,55 @@ class Agent:
             fill, pnl = await self.broker.close(pos, price, reason)
         except Exception as e:
             pos["_close_fail"] = time.time()
+            pos["_fails"] = pos.get("_fails", 0) + 1
             self._throttled(f"closefail_{pos['id']}", 600, f"❌ فشل إغلاق {pos['symbol']}: {e}", "error")
+            if pos["_fails"] >= 2 and hasattr(self.broker, "force_close"):
+                try:
+                    fill, pnl = await self.broker.force_close(pos, price)
+                    memory.log_event(f"🛡️ أُغلقت {pos['symbol']} بالإغلاق القسري بعد فشل الإغلاق العادي", "warn")
+                    self._on_closed(pos, fill, pnl, pos.pop("_closed_by", None) or reason)
+                    return
+                except Exception as e2:
+                    if time.time() - pos.get("_alert", 0) > 1800:
+                        pos["_alert"] = time.time()
+                        notify.send("⚠️ تعذّر إغلاق صفقة", f"{pos['symbol']}: الوكيل يحاول ولم ينجح ({str(e2)[:80]}). "
+                                    "إن استمر، أغلقها يدوياً من Binance.", tags=["warning"], priority=5)
             return
         self._on_closed(pos, fill, pnl, pos.pop("_closed_by", None) or reason)
         if pos.get("_reconciled"):
             await self._rebase_equity([pos])
+
+    async def protect(self):
+        """
+        🛡️ حماية من الكارثة (كل دقيقة، على المنصة الفعلية):
+          1) سعر المنصة نفسها: إن تجاوز الوقف => إغلاق؛ إن تجاوزت الخسارة 1.5R لأي سبب => إغلاق طارئ.
+          2) أمر الوقف يجب أن يكون موجوداً على Binance؛ إن فُقد ولم يمكن إعادته => إغلاق احترازي.
+        """
+        for pos in list(self.broker.positions.values()):
+            if pos["id"] in self._busy or pos["id"] not in self.broker.positions:
+                continue
+            try:
+                px = await self.broker.venue_price(pos)
+            except Exception:
+                px = None
+            px = px or self.prices.get(pos["symbol"])
+            if not px:
+                continue
+            long = pos["side"] == "long"
+            risk = abs(pos["entry"] - pos["init_stop"]) or 1e-12
+            r_now = ((px - pos["entry"]) if long else (pos["entry"] - px)) / risk
+            beyond = px <= pos["stop"] if long else px >= pos["stop"]
+            if r_now <= -1.5 or beyond:
+                why = "emergency" if r_now <= -1.5 else ("trailing" if abs(pos["stop"] - pos["init_stop"]) > 1e-12 else "stop")
+                if why == "emergency":
+                    memory.log_event(f"🚨 إغلاق طارئ {pos['symbol']}: الخسارة {r_now:+.2f}R تجاوزت الحد (سعر المنصة {px:g})", "error")
+                    notify.send("🚨 إغلاق طارئ", f"{pos['symbol']}: الخسارة تجاوزت الحد المسموح ({r_now:+.1f}R) — يُغلقها الوكيل الآن.",
+                                tags=["rotating_light"], priority=5)
+                await self._close(pos, px, why)
+                continue
+            if not await self.broker.ensure_stop(pos):
+                memory.log_event(f"🛡️ {pos['symbol']}: تعذّر وضع وقف الخسارة على المنصة — إغلاق احترازي حتى لا تبقى بلا حماية", "warn")
+                await self._close(pos, px, "protect")
 
     async def _rebase_equity(self, gone):
         """
@@ -957,6 +1033,7 @@ class Agent:
         meta = dict(p.get("meta") or {})
         meta["mfe"] = round(self._mfe(p), 3)
         p["meta"] = meta
+        self.exit_audit.add(p, r, reason, src)
         ev = self.precision.on_result(p["strategy"], r)
         if ev:
             memory.log_event(f"🚨 إنذار مبكر: «{STRATEGY_AR[p['strategy']]}» تتدهور بشكل غير طبيعي — "
@@ -981,6 +1058,9 @@ class Agent:
                            "meta": p.get("meta")})
 
     def _on_closed(self, pos, fill, pnl, reason):
+        if pos["id"] in self._closed_ids:  # لا تُسجَّل نفس الصفقة مرتين (إغلاق ومطابقة في نفس اللحظة)
+            return
+        self._closed_ids.add(pos["id"])
         pnl += pos.get("realized", 0.0)  # + الربح الجزئي المحقق سابقاً
         r = pnl / pos["risk_usd"] if pos.get("risk_usd") else 0
         self._post_close(pos, r, reason, "real")
@@ -1365,7 +1445,20 @@ class Agent:
                     if q["src"] == "real":
                         memory.log_event(f"🔬 تشريح خسارة {q['symbol']} ({STRATEGY_AR.get(q['strategy'], q['strategy'])}): "
                                          f"{AUTOPSY_CATS[cat]}", "learn")
+                for q in self.exit_audit.due(4):
+                    try:
+                        raw = await self.spot.fetch_ohlcv(q["symbol"], "15m", since=int(q["closed"] * 1000), limit=48)
+                        bars = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
+                    except Exception:
+                        bars = None
+                    self.exit_audit.resolve(q, bars)
                 if time.time() - last_review > 6 * 3600:
+                    for rule, on, m, n in self.exit_audit.review():
+                        memory.log_event(
+                            f"📈 تدقيق الخروج: «{EXIT_RULES[rule]}» " + (
+                                f"أُوقفت للمال الحقيقي — كانت تقطع الأرباح ({m:+.2f}R لكل صفقة مقارنة بالبقاء، على {n} حالة)"
+                                if not on else f"أُعيد تفعيلها — صارت مفيدة ({m:+.2f}R على {n} حالة)"), "learn")
+                    self.exit_audit.save()
                     last_review = time.time()
                     for strat, kind, share, on in self.autopsy.review():
                         if on:
@@ -1479,6 +1572,7 @@ class Agent:
             "smart": self.smart.summary(),
             "precision": self.precision.summary(),
             "autopsy": self.autopsy.summary(),
+            "exit_audit": self.exit_audit.summary(),
             "rotation": self.rotation.summary(),
             "why": self.why_not(),
             "health": self.health(),

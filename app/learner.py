@@ -100,7 +100,7 @@ def simulate_trade(sig, future: pd.DataFrame, atr: float, max_bars=48, fee=None,
     يرجع (R-multiple صافي, سبب الخروج, سعر الخروج, عدد الشموع).
     """
     g = dict(DEFAULT_GENOME, **(genome or {}))
-    fee = settings.fee_rate if fee is None else fee
+    fee = settings.fee_rate + settings.slippage if fee is None else fee  # التكلفة الحقيقية: عمولة + فرق سعر
     e = sig.entry
     risk0 = abs(e - sig.stop)
     if risk0 <= 0 or len(future) == 0:

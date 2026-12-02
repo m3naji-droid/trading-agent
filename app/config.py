@@ -70,6 +70,9 @@ class Settings:
 
     fee_rate: float = _f("FEE_RATE", 0.0005)    # عمولة Taker (أمر Market)
     maker_fee: float = _f("MAKER_FEE", 0.0002)  # عمولة Maker (أمر Limit) في Futures
+    spot_fee: float = _f("SPOT_FEE", 0.001)     # عمولة Spot الحقيقية في Binance (0.1% لكل جهة)
+    slippage: float = _f("SLIPPAGE", 0.0003)    # فرق السعر المتوقع عند أوامر Market
+    max_cost_r: float = _f("MAX_COST_R", 0.15)  # يرفض الصفقة إن أكلت التكاليف أكثر من 15% من المخاطرة
     limit_entries: bool = os.getenv("LIMIT_ENTRIES", "1") == "1"
     limit_wait_sec: int = _i("LIMIT_WAIT_SEC", 30)
     data_dir: str = os.getenv("DATA_DIR", "data")
@@ -81,3 +84,8 @@ class Settings:
 
 settings = Settings()
 os.makedirs(settings.data_dir, exist_ok=True)
+
+
+def fee_for(market):
+    """العمولة الحقيقية حسب السوق."""
+    return settings.spot_fee if market == "spot" else settings.fee_rate

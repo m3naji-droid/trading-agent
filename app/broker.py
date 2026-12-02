@@ -12,6 +12,7 @@ import uuid
 from . import memory
 from .config import settings
 from .exchange import fut_symbol
+from .config import fee_for
 
 log = logging.getLogger("broker")
 SLIPPAGE = 0.0003
@@ -46,7 +47,7 @@ class PaperBroker:
         """fill/fee_rate: عند تنفيذ أمر Limit افتراضي (Maker) يمرره الوكيل."""
         d = 1 if pos["side"] == "long" else -1
         fill = fill if fill else price * (1 + d * SLIPPAGE)
-        fee_rate = settings.fee_rate if fee_rate is None else fee_rate
+        fee_rate = fee_for(pos["market"]) if fee_rate is None else fee_rate
         notional = pos["qty"] * fill
         if self.used_margin() + notional / pos["leverage"] > self.balance:
             raise RuntimeError("هامش غير كافٍ")
@@ -66,7 +67,7 @@ class PaperBroker:
         d = 1 if pos["side"] == "long" else -1
         fill = price * (1 - d * SLIPPAGE)
         q = pos["qty"] * frac
-        pnl = (fill - pos["entry"]) * q * d - q * fill * settings.fee_rate
+        pnl = (fill - pos["entry"]) * q * d - q * fill * fee_for(pos["market"])
         self.balance += pnl
         pos["qty"] -= q
         pos["notional"] = pos["qty"] * pos["entry"]
@@ -76,7 +77,7 @@ class PaperBroker:
     async def close(self, pos, price, reason):
         d = 1 if pos["side"] == "long" else -1
         fill = price * (1 - d * SLIPPAGE)
-        fee = pos["qty"] * fill * settings.fee_rate
+        fee = pos["qty"] * fill * fee_for(pos["market"])
         pnl = (fill - pos["entry"]) * pos["qty"] * d - fee
         self.balance += pnl
         self.positions.pop(pos["id"], None)
@@ -234,7 +235,7 @@ class LiveBroker(PaperBroker):
             filled *= (1 - 0.001)  # عمولة spot تُخصم من العملة المشتراة
         pos |= {"id": uuid.uuid4().hex[:10], "entry": fill, "qty": filled, "notional": filled * fill,
                 "opened": time.time(), "best": fill,
-                "fees": pos["exec"]["maker_qty"] * fill * settings.maker_fee + pos["exec"]["taker_qty"] * fill * settings.fee_rate}
+                "fees": pos["exec"]["maker_qty"] * fill * settings.maker_fee + pos["exec"]["taker_qty"] * fill * fee_for(pos["market"])}
         try:
             await self._place_stop(pos)
         except Exception as e:
@@ -279,7 +280,7 @@ class LiveBroker(PaperBroker):
             except Exception as e:
                 log.warning(f"re-place orders after partial: {e}")
         d = 1 if pos["side"] == "long" else -1
-        pnl = (fill - pos["entry"]) * q * d - q * fill * settings.fee_rate
+        pnl = (fill - pos["entry"]) * q * d - q * fill * fee_for(pos["market"])
         pos["notional"] = pos["qty"] * pos["entry"]
         self._save()
         return fill, pnl
@@ -348,6 +349,55 @@ class LiveBroker(PaperBroker):
             if pos["market"] == "spot" and free < qty:  # لا نبيع أكثر مما نملك (عمولات، تقريب)
                 qty = float(ex.amount_to_precision(sym, free))
         o = await ex.create_order(sym, "market", side, qty, None, params)
+        fill = float(o.get("average") or price)
+        d = 1 if pos["side"] == "long" else -1
+        pnl = (fill - pos["entry"]) * pos["qty"] * d - 2 * pos.get("fees", 0)
+        self.positions.pop(pos["id"], None)
+        self._save()
+        return fill, pnl
+
+    async def venue_price(self, pos):
+        """سعر المنصة التي تُنفَّذ عليها الصفقة فعلاً (مهم في الحساب التجريبي: أسعاره قد تبتعد عن الحقيقي)."""
+        ex, sym = self._ex(pos)
+        t = await ex.fetch_ticker(sym)
+        return float(t.get("last") or t.get("close") or 0) or None
+
+    async def ensure_stop(self, pos):
+        """يتأكد أن أمر الوقف موجود وفعّال على المنصة؛ إن لم يكن يعيد وضعه. يرجع False إن بقيت الصفقة بلا حماية."""
+        ex, sym = self._ex(pos)
+        oid = pos.get("stop_order")
+        if oid:
+            try:
+                o = await ex.fetch_order(oid, sym)
+                if o.get("status") in ("open", "closed"):  # closed: نُفذ => المطابقة تتولاه
+                    return True
+            except Exception:
+                pass
+        try:
+            await self._place_stop(pos)
+            self._save()
+            memory.log_event(f"🛡️ أُعيد وضع وقف الخسارة على المنصة لـ {pos['symbol']} (كان مفقوداً)", "warn")
+            return True
+        except Exception as e:
+            log.warning(f"ensure_stop {sym}: {e}")
+            return False
+
+    async def force_close(self, pos, price):
+        """إغلاق بالقوة عند فشل الإغلاق العادي: إلغاء كل الأوامر ثم بيع/شراء الكمية الموجودة فعلاً."""
+        ex, sym = self._ex(pos)
+        try:
+            await ex.cancel_all_orders(sym)
+        except Exception as e:
+            log.warning(f"force cancel_all {sym}: {e}")
+        total, free = await self._held(pos)
+        if total * price < self.min_cost(pos["symbol"], pos["market"]) * 0.5:
+            sf = await self._stop_fill(pos)
+            pos["_closed_by"] = "exchange_stop"
+            return self._gone(pos, sf if sf is not None else price)
+        side = "sell" if pos["side"] == "long" else "buy"
+        q = float(ex.amount_to_precision(sym, free if pos["market"] == "spot" else total))
+        params = {"reduceOnly": True} if pos["market"] == "futures" else {}
+        o = await ex.create_order(sym, "market", side, q, None, params)
         fill = float(o.get("average") or price)
         d = 1 if pos["side"] == "long" else -1
         pnl = (fill - pos["entry"]) * pos["qty"] * d - 2 * pos.get("fees", 0)
