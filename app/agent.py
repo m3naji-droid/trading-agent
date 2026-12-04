@@ -1053,6 +1053,26 @@ class Agent:
         for p in self.broker.positions.values():
             px = self.prices.get(p["symbol"], p["entry"])
             agent += (px - p["entry"]) * p["qty"] * (1 if p["side"] == "long" else -1) + p.get("realized", 0.0)
+        if self._eq_prev is None and self.risk.day_start_equity:
+            # بعد كل تشغيل/تحديث: مطابقة يوم كامل — ما الذي تفسّره صفقات الوكيل منذ بداية اليوم؟ والباقي ليس منه.
+            # (يعالج السحب أو الإيداع الذي حدث أثناء إعادة التشغيل أو قبل هذا الإصدار)
+            day_ts = datetime.strptime(self.risk.day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() if self.risk.day else time.time()
+            with memory._conn() as c:
+                done = c.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE mode=? AND shadow=0 AND closed>=?",
+                                 (self.mode, day_ts)).fetchone()[0] or 0.0
+            open_ = agent - self._closed_pnl
+            flow = (self.equity - self.risk.day_start_equity) - (done + open_)
+            if abs(flow) >= max(2.0, 0.005 * self.equity):
+                self._flows += flow
+                self.risk.add_flow(flow)
+                memory.kv_set(f"flows_{self.mode}", self._flows)
+                memory.log_event(f"💵 مطابقة اليوم مع Binance: تغيّر في الرصيد ليس من صفقات الوكيل ({flow:+,.2f}$) — "
+                                 "إيداع أو سحب أو تداول يدوي، لا يُحسب على الوكيل")
+            r = self.risk
+            if r.frozen and not r.manual_freeze and r.frozen_reason.startswith("التراجع اليومي") \
+                    and r.daily_dd(self.equity) < settings.max_daily_drawdown:
+                r.unfreeze()
+                memory.log_event("✅ رُفع التجميد: التراجع كان بسبب سحب أو تداول يدوي، وليس خسارة من الوكيل", "info")
         if self._eq_prev is not None:
             flow = (self.equity - self._eq_prev) - (agent - self._agent_prev)
             if abs(flow) >= 0.01:
