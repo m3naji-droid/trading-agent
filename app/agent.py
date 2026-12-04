@@ -261,6 +261,17 @@ class Agent:
             self._last_equity_rec = time.time()
         self.maybe_daily_report()
         self.maybe_dream()
+        if self.equity and memory.kv_get("risk_mode") != self.mode:
+            # تغيّر الحساب (محاكاة/تجريبي/حقيقي): قيمة بداية اليوم والقمة من الحساب السابق لا معنى لها هنا
+            r_ = self.risk
+            r_.day_start_equity = r_.peak_equity = self.equity
+            r_.loss_streak = 0
+            if r_.frozen and not r_.manual_freeze:
+                r_.unfreeze()
+            r_.save()
+            memory.kv_set("risk_mode", self.mode)
+            memory.log_event(f"🔁 بداية جديدة لحساب «{self.mode}»: نقطة البداية ${self.equity:,.2f} "
+                             "(لا مقارنة مع قيمة الحساب السابق)")
         reason = self.risk.on_equity(self.equity)
         if reason:
             await self.kill(reason, manual=False)
@@ -1597,6 +1608,8 @@ class Agent:
             "explorer": self.explorer.summary(self.prices),
             "exec": execution.summary(self.mode),
             "smart": self.smart.summary(),
+            "bal": {"spot": getattr(self.broker, "spot_usdt", None), "fut": getattr(self.broker, "fut_balance", None),
+                    "other": getattr(self.broker, "spot_other", None)} if self.mode != "paper" else None,
             "precision": self.precision.summary(),
             "autopsy": self.autopsy.summary(),
             "exit_audit": self.exit_audit.summary(),

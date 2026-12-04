@@ -311,7 +311,10 @@ const MODES={paper:['🧪','محاكاة','أموال وهمية داخل الو
 let BN_OPEN=null,BN_REP={};
 function bnRow(w){const k=(S.keys||{})[w]||{},c=k.check||{},name=w==='live'?'💰 الحساب الحقيقي':'🎓 الحساب التجريبي';
  let h=`<div class="ev"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b>${name}</b>${k.set?`<span class="chip up">✅ مربوط <span class="num" dir="ltr">${k.masked}</span></span>`:'<span class="chip mut">⚪ غير مربوط</span>'}</div>`;
- if(k.set)h+=`<div class="reasons">${k.source==='env'?'مضاف من ملف السيرفر (.env)':`رُبط ${ago(k.saved)}`}${c.futures!=null?` · العقود ${c.futures?'✅':'❌'}`:''}${w==='live'&&c.ip_restrict!=null?` · مقيّد بـ IP ${c.ip_restrict?'✅':'⚠️'}`:''}${c.balance_spot!=null?` · رصيد Spot <span class="num">${f2(c.balance_spot)}</span>$`:''}${c.balance_fut!=null?` · Futures <span class="num">${f2(c.balance_fut)}</span>$`:''}</div>`;
+ if(k.set)h+=`<div class="reasons">${k.source==='env'?'مضاف من ملف السيرفر (.env)':`رُبط ${ago(k.saved)}`}${c.futures!=null?` · العقود ${c.futures?'✅':'❌'}`:''}${w==='live'&&c.ip_restrict!=null?` · مقيّد بـ IP ${c.ip_restrict?'✅':'⚠️'}`:''}</div>`;
+ const lb=S.mode===w&&S.bal?S.bal:null;
+ if(lb)h+=`<div class="reasons">💰 الرصيد الآن: Spot <b class="num">${f2(lb.spot||0)}</b>$ · Futures <b class="num">${f2(lb.fut||0)}</b>$ <span class="mut">(مباشر من Binance)</span></div>`;
+ else if(k.set&&(c.balance_spot!=null||c.balance_fut!=null))h+=`<div class="reasons mut">الرصيد وقت الربط: Spot <span class="num">${f2(c.balance_spot||0)}</span>$ · Futures <span class="num">${f2(c.balance_fut||0)}</span>$</div>`;
  if(BN_OPEN===w){h+=`<div style="margin-top:8px"><input id="bk" placeholder="API Key" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-size:13px">
   <input id="bs" placeholder="Secret Key" type="password" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" style="font-size:13px">
   ${w==='live'?'<input id="bp" placeholder="كلمة مرور لوحة التحكم (للتأكيد)" type="password" autocomplete="current-password" style="font-size:13px">':''}
