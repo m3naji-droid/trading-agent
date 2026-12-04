@@ -101,6 +101,10 @@ class Agent:
         self.exit_audit = ExitAudit()
         self._btc_mtf = 0
         self._closed_ids = set()
+        self._closed_pnl = 0.0      # ربح/خسارة صفقات الوكيل المغلقة منذ التشغيل
+        self._eq_prev = None        # لكشف الإيداع/السحب/التداول اليدوي
+        self._agent_prev = None
+        self._flows = 0.0
         self._last_protect = 0
         self.positioning = Positioning()
         self.rotation = Rotation(memory)
@@ -256,20 +260,24 @@ class Agent:
             await self.protect()
 
         self.equity = await self.broker.equity(self.prices)
+        self.detect_flows()
         if time.time() - self._last_equity_rec > 300:
-            memory.record_equity(self.equity, self.prices.get("BTC/USDT"), self.mode)
+            memory.record_equity(self.equity - self._flows, self.prices.get("BTC/USDT"), self.mode, bal=self.equity)
             self._last_equity_rec = time.time()
         self.maybe_daily_report()
         self.maybe_dream()
         if self.equity and memory.kv_get("risk_mode") != self.mode:
             # تغيّر الحساب (محاكاة/تجريبي/حقيقي): قيمة بداية اليوم والقمة من الحساب السابق لا معنى لها هنا
             r_ = self.risk
-            r_.day_start_equity = r_.peak_equity = self.equity
+            r_.day_start_equity = r_.peak_equity = r_.day_base = self.equity
             r_.loss_streak = 0
             if r_.frozen and not r_.manual_freeze:
                 r_.unfreeze()
             r_.save()
             memory.kv_set("risk_mode", self.mode)
+            self._eq_prev = None
+            self._flows = 0.0
+            memory.kv_set(f"flows_{self.mode}", 0.0)
             memory.log_event(f"🔁 بداية جديدة لحساب «{self.mode}»: نقطة البداية ${self.equity:,.2f} "
                              "(لا مقارنة مع قيمة الحساب السابق)")
         reason = self.risk.on_equity(self.equity)
@@ -1030,6 +1038,32 @@ class Agent:
                 memory.log_event(f"🛡️ {pos['symbol']}: تعذّر وضع وقف الخسارة على المنصة — إغلاق احترازي حتى لا تبقى بلا حماية", "warn")
                 await self._close(pos, px, "protect")
 
+    def detect_flows(self):
+        """
+        💵 يفصل ربح/خسارة الوكيل عن أي تغيير آخر في الرصيد:
+        التغيّر في الرصيد − ما تفسّره صفقات الوكيل (المغلقة + المفتوحة) = إيداع، سحب، أو تداول يدوي منك.
+        هذا الفرق لا يُحسب ربحاً أو خسارة للوكيل، ولا يُطلق مفتاح الطوارئ، ولا يدخل في منحنى الأداء.
+        """
+        if self.mode == "paper" or not self.equity:
+            return
+        if self._eq_prev is None and not getattr(self, "_flows_loaded", False):
+            self._flows = float(memory.kv_get(f"flows_{self.mode}", 0.0) or 0.0)
+            self._flows_loaded = True
+        agent = self._closed_pnl
+        for p in self.broker.positions.values():
+            px = self.prices.get(p["symbol"], p["entry"])
+            agent += (px - p["entry"]) * p["qty"] * (1 if p["side"] == "long" else -1) + p.get("realized", 0.0)
+        if self._eq_prev is not None:
+            flow = (self.equity - self._eq_prev) - (agent - self._agent_prev)
+            if abs(flow) >= 0.01:
+                self._flows += flow
+                self.risk.add_flow(flow)
+                memory.kv_set(f"flows_{self.mode}", self._flows)
+                if abs(flow) >= max(2.0, 0.005 * max(self._eq_prev, 1.0)):
+                    memory.log_event(f"💵 تغيّر في رصيد Binance ليس من صفقات الوكيل ({flow:+,.2f}$): إيداع أو سحب أو تداول يدوي — "
+                                     "لا يُحسب ربحاً أو خسارة للوكيل")
+        self._eq_prev, self._agent_prev = self.equity, agent
+
     async def _rebase_equity(self, gone):
         """
         صفقة أغلقها Binance بينما ظن الوكيل أنها ما زالت مفتوحة => كانت قيمة المحفظة تُحسب مرتين.
@@ -1038,10 +1072,11 @@ class Agent:
         self.equity = await self.broker.equity(self.prices)
         since = min(p.get("opened", time.time()) for p in gone)
         n = memory.delete_equity_since(self.mode, since)
-        memory.record_equity(self.equity, self.prices.get("BTC/USDT"), self.mode)
-        self.risk.day_start_equity = self.equity
+        memory.record_equity(self.equity - self._flows, self.prices.get("BTC/USDT"), self.mode, bal=self.equity)
+        self.risk.day_start_equity = self.risk.day_base = self.equity
         self.risk.peak_equity = self.equity
         self.risk.save()
+        self._eq_prev = None
         memory.log_event(f"🧾 مطابقة مع Binance: {len(gone)} صفقة أغلقها وقف المنصة بينما كان الوكيل يعدّها مفتوحة — "
                          f"صُححت قيمة المحفظة إلى ${self.equity:,.2f} وحُذفت {n} نقطة متضخمة من المنحنى", "warn")
 
@@ -1085,6 +1120,7 @@ class Agent:
             return
         self._closed_ids.add(pos["id"])
         pnl += pos.get("realized", 0.0)  # + الربح الجزئي المحقق سابقاً
+        self._closed_pnl += pnl
         r = pnl / pos["risk_usd"] if pos.get("risk_usd") else 0
         self._post_close(pos, r, reason, "real")
         memory.save_trade(pos | {"stop": pos.get("init_stop", pos["stop"]), "exit": fill, "pnl": pnl, "r_mult": r, "exit_reason": reason,

@@ -15,6 +15,7 @@ class RiskManager:
         self.loss_streak = st.get("loss_streak", 0)
         self.day = st.get("day", "")
         self.day_start_equity = st.get("day_start_equity", 0.0)
+        self.day_base = st.get("day_base", self.day_start_equity)  # مقام نسبة الخسارة: لا يصغر بسبب سحب أو تداول يدوي
         self.frozen = st.get("frozen", False)
         self.frozen_reason = st.get("frozen_reason", "")
         self.manual_freeze = st.get("manual_freeze", False)
@@ -79,12 +80,12 @@ class RiskManager:
         """يُستدعى كل دورة. يرجع سبب التجميد إذا لزم."""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if today != self.day:
-            self.day, self.day_start_equity = today, equity
+            self.day, self.day_start_equity, self.day_base = today, equity, equity
             if self.frozen and not self.manual_freeze:  # يوم جديد => استئناف تلقائي
                 self.frozen, self.frozen_reason = False, ""
                 memory.log_event("☀️ يوم جديد: رفع التجميد التلقائي واستئناف التداول")
         self.peak_equity = max(self.peak_equity, equity)
-        dd = 1 - equity / self.day_start_equity if self.day_start_equity else 0
+        dd = self.daily_dd(equity)
         self.daily_dd_now = dd
         self.save()
         if not self.frozen and dd >= settings.max_daily_drawdown:
@@ -92,7 +93,15 @@ class RiskManager:
         return None
 
     def daily_dd(self, equity):
-        return 1 - equity / self.day_start_equity if self.day_start_equity else 0.0
+        base = max(self.day_base or 0.0, self.day_start_equity or 0.0)
+        return (self.day_start_equity - equity) / base if base else 0.0
+
+    def add_flow(self, flow):
+        """إيداع/سحب/تداول يدوي: يُزاح خط البداية بنفس المبلغ، ولا يصغر المقام => لا خسارة وهمية."""
+        self.day_start_equity += flow
+        self.peak_equity += flow
+        self.day_base = max(self.day_base or 0.0, self.day_start_equity)
+        self.save()
 
     def freeze(self, reason, manual=False):
         self.frozen, self.frozen_reason, self.manual_freeze = True, reason, manual

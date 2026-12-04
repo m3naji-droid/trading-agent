@@ -39,7 +39,7 @@ def init():
         CREATE TABLE IF NOT EXISTS equity(ts REAL, value REAL);
         CREATE INDEX IF NOT EXISTS ix_tr ON trades(strategy, side, closed);
         """)
-        for col in ("btc REAL", "mode TEXT"):  # ترقية قاعدة البيانات القديمة
+        for col in ("btc REAL", "mode TEXT", "bal REAL"):  # ترقية قاعدة البيانات القديمة
             try:
                 c.execute(f"ALTER TABLE equity ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -86,9 +86,11 @@ def kv_set(k, v):
         c.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (k, json.dumps(v, default=_jsonable)))
 
 
-def record_equity(value, btc=None, mode=None):
+def record_equity(value, btc=None, mode=None, bal=None):
+    """value = أداء الوكيل (الرصيد ناقص الإيداعات/السحوبات/التداول اليدوي)، bal = الرصيد الفعلي."""
     with _lock, _conn() as c:
-        c.execute("INSERT INTO equity(ts,value,btc,mode) VALUES(?,?,?,?)", (time.time(), value, btc, mode))
+        c.execute("INSERT INTO equity(ts,value,btc,mode,bal) VALUES(?,?,?,?,?)",
+                  (time.time(), value, btc, mode, value if bal is None else bal))
 
 
 def _mode_clause(mode):
