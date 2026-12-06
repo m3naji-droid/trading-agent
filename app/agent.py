@@ -1665,7 +1665,7 @@ class Agent:
             "exec": execution.summary(self.mode),
             "smart": self.smart.summary(),
             "bal": {"spot": getattr(self.broker, "spot_usdt", None), "fut": getattr(self.broker, "fut_balance", None),
-                    "other": getattr(self.broker, "spot_other", None)} if self.mode != "paper" else None,
+                    "wallets": getattr(self.broker, "wallets", None)} if self.mode != "paper" else None,
             "precision": self.precision.summary(),
             "autopsy": self.autopsy.summary(),
             "exit_audit": self.exit_audit.summary(),

@@ -313,7 +313,16 @@ function bnRow(w){const k=(S.keys||{})[w]||{},c=k.check||{},name=w==='live'?'�
  let h=`<div class="ev"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b>${name}</b>${k.set?`<span class="chip up">✅ مربوط <span class="num" dir="ltr">${k.masked}</span></span>`:'<span class="chip mut">⚪ غير مربوط</span>'}</div>`;
  if(k.set)h+=`<div class="reasons">${k.source==='env'?'مضاف من ملف السيرفر (.env)':`رُبط ${ago(k.saved)}`}${c.futures!=null?` · العقود ${c.futures?'✅':'❌'}`:''}${w==='live'&&c.ip_restrict!=null?` · مقيّد بـ IP ${c.ip_restrict?'✅':'⚠️'}`:''}</div>`;
  const lb=S.mode===w&&S.bal?S.bal:null;
- if(lb)h+=`<div class="reasons">💰 الرصيد الآن: Spot <b class="num">${f2(lb.spot||0)}</b>$ · Futures <b class="num">${f2(lb.fut||0)}</b>$ <span class="mut">(مباشر من Binance)</span></div>`;
+ if(lb){h+=`<div class="reasons">💰 ما يستطيع الوكيل التداول به: Spot <b class="num">${f2(lb.spot||0)}</b> USDT · Futures <b class="num">${f2(lb.fut||0)}</b>$ <span class="mut">(مباشر من Binance)</span></div>`;
+  const W=lb.wallets;if(W){const ST=['USDC','FDUSD','BUSD','TUSD','DAI','USDP','USDE','USD1','RLUSD'],fm=x=>`${x.asset} <span class="num">${x.qty<1?x.qty.toPrecision(3):f2(x.qty)}</span>${x.usd&&x.asset!=='USDT'?` (~<span class="num">${f2(x.usd)}</span>$)`:''}`;
+   const fu=(W.funding||[]).filter(x=>x.usd>=1),fuT=fu.reduce((a,x)=>a+x.usd,0),so=W.spot.filter(x=>x.asset!=='USDT'&&x.usd>=1),st=so.filter(x=>ST.includes(x.asset));
+   h+=`<div class="ev" style="margin-top:6px"><b>🔎 أين أموالك على Binance؟</b>`+
+    `<div class="reasons">🟢 Spot: ${W.spot.filter(x=>x.usd>=1||x.asset==='USDT').map(fm).join(' · ')||'فارغ'}</div>`+
+    `<div class="reasons">🟢 Futures: <span class="num">${f2(W.fut||0)}</span>$</div>`+
+    (W.funding===null?'<div class="reasons mut">التمويل (Funding): تعذّرت قراءته</div>':`<div class="reasons">${fu.length?'🟠':'⚪'} التمويل (Funding): ${fu.map(fm).join(' · ')||'فارغ'}</div>`)+
+    (fu.length?`<div class="reasons dn"><b>⚠️ لديك نحو ${f2(fuT)}$ في محفظة التمويل (Funding) — الوكيل لا يستطيع التداول منها.</b> انقلها: تطبيق Binance ← المحافظ (Assets) ← Transfer ← من Funding إلى Spot (أو USDⓈ-M Futures) ← اختر USDT ← Max ← Confirm.</div>`:'')+
+    (st.length?`<div class="reasons dn"><b>⚠️ في Spot عملات مستقرة غير USDT (${st.map(x=>x.asset).join('، ')}) — الوكيل يتداول بـ USDT فقط.</b> حوّلها: Binance ← Convert ← من ${st[0].asset} إلى USDT.</div>`:'')+
+    (so.length>st.length?`<div class="reasons mut">عملات أخرى في Spot (${so.filter(x=>!ST.includes(x.asset)).map(x=>x.asset).join('، ')}) لا يلمسها الوكيل.</div>`:'')+`</div>`}}
  else if(k.set&&(c.balance_spot!=null||c.balance_fut!=null))h+=`<div class="reasons mut">الرصيد وقت الربط: Spot <span class="num">${f2(c.balance_spot||0)}</span>$ · Futures <span class="num">${f2(c.balance_fut||0)}</span>$</div>`;
  if(BN_OPEN===w){h+=`<div style="margin-top:8px"><input id="bk" placeholder="API Key" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-size:13px">
   <input id="bs" placeholder="Secret Key" type="password" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" style="font-size:13px">

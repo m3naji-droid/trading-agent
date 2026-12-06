@@ -117,11 +117,40 @@ class LiveBroker(PaperBroker):
             fut_eq = float(fb.get("info", {}).get("totalMarginBalance") or fb.get("USDT", {}).get("total") or 0)
             self.fut_balance = fut_eq
             self.spot_usdt = usdt
+            await self._wallets(sb, prices, fut_eq)
             self._last_equity = usdt + spot_val + fut_eq
             self.balance = usdt + fut_eq
         except Exception as e:
             log.warning(f"تعذر قراءة الرصيد: {e}")
         return self._last_equity
+
+    STABLES = {"USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USDP", "USDE", "USD1", "RLUSD"}
+
+    async def _wallets(self, sb, prices, fut_eq):
+        """أين المال بالضبط؟ Spot (بأي عملة) + Funding + Futures — يُحدَّث كل 5 دقائق."""
+        if time.time() - getattr(self, "_w_ts", 0) < 300:
+            return
+        self._w_ts = time.time()
+
+        def val(a, q):
+            return q if a in self.STABLES else q * float(prices.get(f"{a}/USDT") or 0)
+        spot = []
+        for a, v in (sb.get("total") or {}).items():
+            q = float(v or 0)
+            if q > 0:
+                spot.append({"asset": a, "qty": q, "usd": val(a, q)})
+        funding = []
+        try:
+            for r in await self.spot.sapi_post_asset_get_funding_asset({}):
+                q = float(r.get("free") or 0) + float(r.get("locked") or 0) + float(r.get("freeze") or 0)
+                if q > 0:
+                    funding.append({"asset": r["asset"], "qty": q, "usd": val(r["asset"], q)})
+        except Exception as e:
+            log.debug(f"funding: {e}")
+            funding = None
+        key = lambda x: -x["usd"]
+        self.wallets = {"spot": sorted(spot, key=key)[:8], "funding": sorted(funding, key=key)[:8] if funding is not None else None,
+                        "fut": fut_eq, "ts": time.time()}
 
     def _ex(self, pos):
         return (self.fut, fut_symbol(pos["symbol"])) if pos["market"] == "futures" else (self.spot, pos["symbol"])
