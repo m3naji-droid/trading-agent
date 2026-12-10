@@ -841,6 +841,8 @@ class Agent:
     def futures_empty(self):
         """محفظة العقود على Binance فارغة => صفقات شراء Spot فقط (لا بيع على المكشوف ولا رافعة)."""
         fb = getattr(self.broker, "fut_balance", None)
+        if time.time() < getattr(self, "_fut_block_until", 0):  # أوامر الوقف على العقود تفشل => Spot فقط مؤقتاً
+            return True
         return self.mode != "paper" and fb is not None and fb < 10
 
     def _block(self, k):
@@ -1037,6 +1039,17 @@ class Agent:
             if not await self.broker.ensure_stop(pos):
                 memory.log_event(f"🛡️ {pos['symbol']}: تعذّر وضع وقف الخسارة على المنصة — إغلاق احترازي حتى لا تبقى بلا حماية", "warn")
                 await self._close(pos, px, "protect")
+                if pos["market"] == "futures":
+                    fails = [t for t in getattr(self, "_protect_fails", []) if t > time.time() - 7200] + [time.time()]
+                    self._protect_fails = fails
+                    if len(fails) >= 3:
+                        self._fut_block_until = time.time() + 6 * 3600
+                        self._protect_fails = []
+                        memory.log_event("⛔ أوامر وقف الخسارة على العقود تُرفض من Binance بشكل متكرر — "
+                                         "الوكيل يتوقف عن العقود 6 ساعات ويتداول Spot فقط", "error")
+                        notify.send("⛔ مشكلة في أوامر وقف العقود", "Binance يرفض أوامر وقف الخسارة على العقود. "
+                                    "أوقف الوكيل العقود 6 ساعات (Spot فقط) حتى لا يفتح ويغلق صفقات بلا فائدة.",
+                                    tags=["warning"], priority=4)
 
     def detect_flows(self):
         """

@@ -155,14 +155,69 @@ class LiveBroker(PaperBroker):
     def _ex(self, pos):
         return (self.fut, fut_symbol(pos["symbol"])) if pos["market"] == "futures" else (self.spot, pos["symbol"])
 
+    # ------------------------------------------------------------- أوامر العقود الشرطية (Algo Service)
+    # منذ 2025-12-09 يرفض Binance أوامر STOP_MARKET / TAKE_PROFIT_MARKET على المسار القديم (-4120)
+    # ويجب إرسالها إلى /fapi/v1/algoOrder. نستخدم المسار الجديد، ونرجع للقديم فقط إن لم يتوفر.
+    async def _conditional(self, pos, otype, trigger):
+        ex, sym = self._ex(pos)
+        side = "SELL" if pos["side"] == "long" else "BUY"
+        qty = ex.amount_to_precision(sym, pos["qty"])
+        trig = ex.price_to_precision(sym, trigger)
+        try:
+            r = await ex.request("algoOrder", "fapiPrivate", "POST", {
+                "algoType": "CONDITIONAL", "symbol": ex.market(sym)["id"], "side": side, "type": otype,
+                "triggerPrice": trig, "quantity": qty, "reduceOnly": "true", "workingType": "MARK_PRICE",
+                "priceProtect": "true"})
+            return f"algo:{r['algoId']}"
+        except Exception as e:
+            if "-4120" in str(e) or "algo" not in str(e).lower():
+                log.info(f"algoOrder {sym} {otype}: {e} — تجربة المسار القديم")
+            o = await ex.create_order(sym, otype, side.lower(), float(qty), None,
+                                      {"stopPrice": float(trig), "reduceOnly": True, "workingType": "MARK_PRICE"})
+            return o.get("id")
+
+    async def _get_order(self, pos, oid):
+        """حالة أمر (عادي أو شرطي): {"status": open/closed/canceled, "average": سعر التنفيذ, "filled": كمية}."""
+        ex, sym = self._ex(pos)
+        if str(oid).startswith("algo:"):
+            r = await ex.request("algoOrder", "fapiPrivate", "GET", {"algoId": str(oid)[5:]})
+            st = str(r.get("algoStatus") or "").upper()
+            px = float(r.get("actualPrice") or 0) or None
+            if st in ("NEW", "WORKING", "ACCEPTED"):
+                return {"status": "open", "average": None, "filled": 0.0}
+            if st in ("TRIGGERED", "FINISHED", "FILLED"):
+                return {"status": "closed", "average": px or float(r.get("triggerPrice") or 0) or None,
+                        "filled": float(r.get("actualQty") or r.get("quantity") or pos["qty"])}
+            return {"status": "canceled", "average": None, "filled": 0.0}
+        return await ex.fetch_order(oid, sym)
+
+    async def _cancel_id(self, pos, oid):
+        ex, sym = self._ex(pos)
+        if str(oid).startswith("algo:"):
+            await ex.request("algoOrder", "fapiPrivate", "DELETE", {"algoId": str(oid)[5:]})
+        else:
+            await ex.cancel_order(oid, sym)
+
+    async def _cancel_everything(self, pos):
+        ex, sym = self._ex(pos)
+        try:
+            await ex.cancel_all_orders(sym)
+        except Exception as e:
+            log.warning(f"cancel_all {sym}: {e}")
+        if pos["market"] == "futures":
+            try:
+                await ex.request("algoOpenOrders", "fapiPrivate", "DELETE", {"symbol": ex.market(sym)["id"]})
+            except Exception as e:
+                log.debug(f"cancel algo all {sym}: {e}")
+
     async def _place_stop(self, pos):
         ex, sym = self._ex(pos)
         side = "sell" if pos["side"] == "long" else "buy"
         qty = float(ex.amount_to_precision(sym, pos["qty"]))
         stop = float(ex.price_to_precision(sym, pos["stop"]))
         if pos["market"] == "futures":
-            o = await ex.create_order(sym, "STOP_MARKET", side, qty, None,
-                                      {"stopPrice": stop, "reduceOnly": True, "workingType": "MARK_PRICE"})
+            pos["stop_order"] = await self._conditional(pos, "STOP_MARKET", pos["stop"])
+            return
         else:
             limit = float(ex.price_to_precision(sym, stop * 0.995))
             o = await ex.create_order(sym, "STOP_LOSS_LIMIT", side, qty, limit,
@@ -174,18 +229,13 @@ class LiveBroker(PaperBroker):
         if pos["market"] != "futures":
             return
         ex, sym = self._ex(pos)
-        side = "sell" if pos["side"] == "long" else "buy"
-        qty = float(ex.amount_to_precision(sym, pos["qty"]))
-        tp = float(ex.price_to_precision(sym, pos["target"]))
-        o = await ex.create_order(sym, "TAKE_PROFIT_MARKET", side, qty, None,
-                                  {"stopPrice": tp, "reduceOnly": True, "workingType": "MARK_PRICE"})
-        pos["tp_order"] = o.get("id")
+        pos["tp_order"] = await self._conditional(pos, "TAKE_PROFIT_MARKET", pos["target"])
 
     async def _cancel_tp(self, pos):
         if pos.get("tp_order"):
             ex, sym = self._ex(pos)
             try:
-                await ex.cancel_order(pos["tp_order"], sym)
+                await self._cancel_id(pos, pos["tp_order"])
             except Exception as e:
                 log.debug(f"cancel tp: {e}")
             pos["tp_order"] = None
@@ -195,7 +245,7 @@ class LiveBroker(PaperBroker):
             pos["last_stop_order"] = pos["stop_order"]
             ex, sym = self._ex(pos)
             try:
-                await ex.cancel_order(pos["stop_order"], sym)
+                await self._cancel_id(pos, pos["stop_order"])
             except Exception as e:
                 log.debug(f"cancel stop: {e}")
             pos["stop_order"] = None
@@ -323,7 +373,7 @@ class LiveBroker(PaperBroker):
             if not oid:
                 continue
             try:
-                o = await ex.fetch_order(oid, sym)
+                o = await self._get_order(pos, oid)
             except Exception:
                 continue
             if o.get("status") == "closed" or float(o.get("filled") or 0) >= pos["qty"] * 0.5:
@@ -372,7 +422,7 @@ class LiveBroker(PaperBroker):
                 return self._gone(pos, sf if sf is not None else price)
             if pos["market"] == "spot" and free < qty * 0.99 and total >= qty * 0.99:
                 try:  # الكمية محجوزة في أمر قديم على المنصة (مثل وقف لم يُلغَ) — نلغيه أولاً
-                    await ex.cancel_all_orders(sym)
+                    await self._cancel_everything(pos)
                     total, free = await self._held(pos)
                 except Exception as e:
                     log.warning(f"cancel_all {sym}: {e}")
@@ -398,11 +448,14 @@ class LiveBroker(PaperBroker):
         oid = pos.get("stop_order")
         if oid:
             try:
-                o = await ex.fetch_order(oid, sym)
+                o = await self._get_order(pos, oid)
                 if o.get("status") in ("open", "closed"):  # closed: نُفذ => المطابقة تتولاه
                     return True
-            except Exception:
-                pass
+            except Exception as e:
+                # تعذّر السؤال عن الأمر ≠ الأمر غير موجود. لا نغلق الصفقة بسبب عدم اليقين:
+                # المراقبة اللحظية والإغلاق الطارئ (1.5R) ما زالا يحميانها.
+                log.warning(f"ensure_stop query {sym}: {e}")
+                return True
         try:
             await self._place_stop(pos)
             self._save()
@@ -415,10 +468,7 @@ class LiveBroker(PaperBroker):
     async def force_close(self, pos, price):
         """إغلاق بالقوة عند فشل الإغلاق العادي: إلغاء كل الأوامر ثم بيع/شراء الكمية الموجودة فعلاً."""
         ex, sym = self._ex(pos)
-        try:
-            await ex.cancel_all_orders(sym)
-        except Exception as e:
-            log.warning(f"force cancel_all {sym}: {e}")
+        await self._cancel_everything(pos)
         total, free = await self._held(pos)
         if total * price < self.min_cost(pos["symbol"], pos["market"]) * 0.5:
             sf = await self._stop_fill(pos)
@@ -444,7 +494,7 @@ class LiveBroker(PaperBroker):
                 if not pos.get(key):
                     continue
                 try:
-                    o = await ex.fetch_order(pos[key], sym)
+                    o = await self._get_order(pos, pos[key])
                 except Exception:
                     continue
                 if o.get("status") == "closed":
