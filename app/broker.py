@@ -158,6 +158,77 @@ class LiveBroker(PaperBroker):
     # ------------------------------------------------------------- أوامر العقود الشرطية (Algo Service)
     # منذ 2025-12-09 يرفض Binance أوامر STOP_MARKET / TAKE_PROFIT_MARKET على المسار القديم (-4120)
     # ويجب إرسالها إلى /fapi/v1/algoOrder. نستخدم المسار الجديد، ونرجع للقديم فقط إن لم يتوفر.
+    @staticmethod
+    def _fapi(ex, method, path, params):
+        """
+        نداء مباشر لـ Binance Futures. نفضّل الدالة التي تولّدها مكتبة ccxt للمسار (fapiPrivatePostAlgoOrder…)
+        لأن طريقة request العامة تختلف بين نسخ المكتبة.
+        """
+        cap = path[0].upper() + path[1:]
+        for name in (f"fapiPrivate{method.capitalize()}{cap}", f"fapiprivate_{method.lower()}_{path.lower()}"):
+            fn = getattr(ex, name, None)
+            if fn:
+                return fn(params)
+        return ex.request(path, "fapiPrivate", method, params)
+
+    async def cleanup_orphans(self):
+        """
+        🧹 يلغي أوامر الوقف/الهدف القديمة المتروكة على عملات لا توجد عليها أي صفقة مفتوحة.
+        تراكمها يجعل Binance يرفض أي وقف جديد (-4045 Reach max stop order limit).
+        لا يلمس أي أمر على عملة فيها صفقة مفتوحة (للوكيل أو لك)، ولا أوامر الدخول العادية.
+        """
+        fut = self.fut
+        try:
+            ps = await fut.fetch_positions()
+        except Exception as e:
+            log.warning(f"cleanup positions: {e}")
+            return 0
+        keep = {p.get("symbol") for p in ps if abs(float(p.get("contracts") or 0)) > 0}
+        keep |= {fut_symbol(p["symbol"]) for p in self.positions.values() if p["market"] == "futures"}
+        keep_ids = set()
+        for k in keep:
+            try:
+                keep_ids.add(fut.market(k)["id"])
+            except Exception:
+                pass
+        n = 0
+        try:
+            fut.options["warnOnFetchOpenOrdersWithoutSymbol"] = False
+            for o in await fut.fetch_open_orders():
+                info = o.get("info") or {}
+                if o.get("symbol") in keep or info.get("symbol") in keep_ids:
+                    continue
+                typ = str(info.get("type") or info.get("origType") or "").upper()
+                ro = bool(o.get("reduceOnly")) or str(info.get("reduceOnly")).lower() == "true" \
+                    or str(info.get("closePosition")).lower() == "true"
+                if ro or typ in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
+                    try:
+                        await fut.cancel_order(o["id"], o["symbol"])
+                        n += 1
+                    except Exception as e:
+                        log.debug(f"cancel orphan {o.get('symbol')}: {e}")
+        except Exception as e:
+            log.warning(f"cleanup open orders: {e}")
+        try:
+            r = await self._fapi(fut, "GET", "openAlgoOrders", {})
+            rows = r if isinstance(r, list) else (r.get("orders") or r.get("rows") or [])
+            for a in rows:
+                if a.get("symbol") in keep_ids:
+                    continue
+                if str(a.get("reduceOnly")).lower() == "true" or str(a.get("closePosition")).lower() == "true" \
+                        or str(a.get("orderType") or a.get("type") or "").upper() in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
+                    try:
+                        await self._fapi(fut, "DELETE", "algoOrder", {"algoId": a["algoId"]})
+                        n += 1
+                    except Exception as e:
+                        log.debug(f"cancel orphan algo: {e}")
+        except Exception as e:
+            log.debug(f"cleanup algo: {e}")
+        if n:
+            memory.log_event(f"🧹 أُلغيت {n} أوامر وقف/هدف قديمة متروكة على Binance (على عملات بلا صفقات) — "
+                             "كانت تمنع وضع أوامر وقف جديدة", "warn")
+        return n
+
     async def _conditional(self, pos, otype, trigger):
         """
         يجرّب عدة طرق بالترتيب حتى ينجح أحدها، ويجمع رسالة Binance الحقيقية لكل محاولة فاشلة
@@ -171,9 +242,9 @@ class LiveBroker(PaperBroker):
         base = {"algoType": "CONDITIONAL", "symbol": mid, "side": side, "type": otype, "triggerPrice": trig,
                 "workingType": "MARK_PRICE"}
         tries = [
-            ("algo+qty", lambda: ex.request("algoOrder", "fapiPrivate", "POST",
+            ("algo+qty", lambda: self._fapi(ex, "POST", "algoOrder",
                                             {**base, "quantity": qty, "reduceOnly": "true", "priceProtect": "true"})),
-            ("algo+closePosition", lambda: ex.request("algoOrder", "fapiPrivate", "POST",
+            ("algo+closePosition", lambda: self._fapi(ex, "POST", "algoOrder",
                                                       {**base, "closePosition": "true"})),
             ("ccxt-unified", lambda: ex.create_order(sym, "market", side.lower(), float(qty), None,
                                                      {("stopLossPrice" if otype == "STOP_MARKET" else "takeProfitPrice"): float(trig),
@@ -198,6 +269,13 @@ class LiveBroker(PaperBroker):
                 return oid
             except Exception as e:
                 errs.append(f"{name}: {str(e)[:160]}")
+        if "-4045" in " ".join(errs) and not getattr(self, "_cleaning", False):
+            self._cleaning = True
+            try:
+                if await self.cleanup_orphans():
+                    return await self._conditional(pos, otype, trigger)
+            finally:
+                self._cleaning = False
         self.last_cond_error = {"ts": time.time(), "symbol": sym, "type": otype, "errors": errs}
         raise RuntimeError(" | ".join(errs)[:600])
 
@@ -205,7 +283,7 @@ class LiveBroker(PaperBroker):
         """حالة أمر (عادي أو شرطي): {"status": open/closed/canceled, "average": سعر التنفيذ, "filled": كمية}."""
         ex, sym = self._ex(pos)
         if str(oid).startswith("algo:"):
-            r = await ex.request("algoOrder", "fapiPrivate", "GET", {"algoId": str(oid)[5:]})
+            r = await self._fapi(ex, "GET", "algoOrder", {"algoId": str(oid)[5:]})
             st = str(r.get("algoStatus") or "").upper()
             px = float(r.get("actualPrice") or 0) or None
             if st in ("NEW", "WORKING", "ACCEPTED"):
@@ -219,7 +297,7 @@ class LiveBroker(PaperBroker):
     async def _cancel_id(self, pos, oid):
         ex, sym = self._ex(pos)
         if str(oid).startswith("algo:"):
-            await ex.request("algoOrder", "fapiPrivate", "DELETE", {"algoId": str(oid)[5:]})
+            await self._fapi(ex, "DELETE", "algoOrder", {"algoId": str(oid)[5:]})
         else:
             await ex.cancel_order(oid, sym)
 
@@ -231,7 +309,7 @@ class LiveBroker(PaperBroker):
             log.warning(f"cancel_all {sym}: {e}")
         if pos["market"] == "futures":
             try:
-                await ex.request("algoOpenOrders", "fapiPrivate", "DELETE", {"symbol": ex.market(sym)["id"]})
+                await self._fapi(ex, "DELETE", "algoOpenOrders", {"symbol": ex.market(sym)["id"]})
             except Exception as e:
                 log.debug(f"cancel algo all {sym}: {e}")
 

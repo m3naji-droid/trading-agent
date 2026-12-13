@@ -178,6 +178,11 @@ class Agent:
             if not self.key_check["ok"]:
                 self.risk.freeze("مفتاح API يملك صلاحية السحب", manual=True)
             self.broker = LiveBroker(self.spot, self.fut, self.mode)
+        if self.mode != "paper" and hasattr(self.broker, "cleanup_orphans"):
+            try:
+                await self.broker.cleanup_orphans()
+            except Exception as e:
+                log.warning(f"cleanup_orphans: {e}")
         memory.log_event(f"🚀 بدأ الوكيل في وضع {self.mode.upper()}")
         if self.mode == "testnet":
             execution.mark_testnet_start()
@@ -1018,6 +1023,12 @@ class Agent:
           1) سعر المنصة نفسها: إن تجاوز الوقف => إغلاق؛ إن تجاوزت الخسارة 1.5R لأي سبب => إغلاق طارئ.
           2) أمر الوقف يجب أن يكون موجوداً على Binance؛ إن فُقد ولم يمكن إعادته => إغلاق احترازي.
         """
+        if time.time() - getattr(self, "_last_cleanup", 0) > 3600 and hasattr(self.broker, "cleanup_orphans"):
+            self._last_cleanup = time.time()
+            try:
+                await self.broker.cleanup_orphans()
+            except Exception as e:
+                log.warning(f"cleanup_orphans: {e}")
         for pos in list(self.broker.positions.values()):
             if pos["id"] in self._busy or pos["id"] not in self.broker.positions:
                 continue
