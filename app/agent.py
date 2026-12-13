@@ -798,6 +798,10 @@ class Agent:
         if not self.fresh_candle():
             nx = int(CANDLE - time.time() % CANDLE)
             add("🕯️", f"يدخل فقط فور إغلاق الشمعة — التحليل التالي بعد {nx // 60}:{nx % 60:02d}", "info")
+        ce = getattr(self.broker, "last_cond_error", None)
+        if ce and time.time() - ce["ts"] < 86400:
+            add("⛔", "Binance يرفض أوامر وقف الخسارة على العقود، فيغلق الوكيل الصفقة فوراً للحماية. رد Binance: "
+                      + " | ".join(ce["errors"])[:400], "warn")
         if self.futures_empty():
             add("📭", "محفظة العقود (Futures) على Binance فارغة — الوكيل يدخل صفقات شراء Spot فقط ولا يستطيع البيع على المكشوف. "
                       "لتفعيل العقود: حوّل جزءاً من رصيد USDT إلى محفظة Futures في Binance", "info")
@@ -1037,7 +1041,9 @@ class Agent:
                 await self._close(pos, px, why)
                 continue
             if not await self.broker.ensure_stop(pos):
-                memory.log_event(f"🛡️ {pos['symbol']}: تعذّر وضع وقف الخسارة على المنصة — إغلاق احترازي حتى لا تبقى بلا حماية", "warn")
+                ce = getattr(self.broker, "last_cond_error", None) or {}
+                memory.log_event(f"🛡️ {pos['symbol']}: تعذّر وضع وقف الخسارة على المنصة — إغلاق احترازي. "
+                                 f"رد Binance: {' | '.join(ce.get('errors') or ['غير معروف'])[:500]}", "warn")
                 await self._close(pos, px, "protect")
                 if pos["market"] == "futures":
                     fails = [t for t in getattr(self, "_protect_fails", []) if t > time.time() - 7200] + [time.time()]
@@ -1677,6 +1683,7 @@ class Agent:
             "explorer": self.explorer.summary(self.prices),
             "exec": execution.summary(self.mode),
             "smart": self.smart.summary(),
+            "stop_error": getattr(self.broker, "last_cond_error", None),
             "bal": {"spot": getattr(self.broker, "spot_usdt", None), "fut": getattr(self.broker, "fut_balance", None),
                     "wallets": getattr(self.broker, "wallets", None)} if self.mode != "paper" else None,
             "precision": self.precision.summary(),

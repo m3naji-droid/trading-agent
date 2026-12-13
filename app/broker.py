@@ -159,22 +159,47 @@ class LiveBroker(PaperBroker):
     # منذ 2025-12-09 يرفض Binance أوامر STOP_MARKET / TAKE_PROFIT_MARKET على المسار القديم (-4120)
     # ويجب إرسالها إلى /fapi/v1/algoOrder. نستخدم المسار الجديد، ونرجع للقديم فقط إن لم يتوفر.
     async def _conditional(self, pos, otype, trigger):
+        """
+        يجرّب عدة طرق بالترتيب حتى ينجح أحدها، ويجمع رسالة Binance الحقيقية لكل محاولة فاشلة
+        (حتى تظهر في سجل الأحداث بدل أن تختفي).
+        """
         ex, sym = self._ex(pos)
         side = "SELL" if pos["side"] == "long" else "BUY"
         qty = ex.amount_to_precision(sym, pos["qty"])
         trig = ex.price_to_precision(sym, trigger)
-        try:
-            r = await ex.request("algoOrder", "fapiPrivate", "POST", {
-                "algoType": "CONDITIONAL", "symbol": ex.market(sym)["id"], "side": side, "type": otype,
-                "triggerPrice": trig, "quantity": qty, "reduceOnly": "true", "workingType": "MARK_PRICE",
-                "priceProtect": "true"})
-            return f"algo:{r['algoId']}"
-        except Exception as e:
-            if "-4120" in str(e) or "algo" not in str(e).lower():
-                log.info(f"algoOrder {sym} {otype}: {e} — تجربة المسار القديم")
-            o = await ex.create_order(sym, otype, side.lower(), float(qty), None,
-                                      {"stopPrice": float(trig), "reduceOnly": True, "workingType": "MARK_PRICE"})
-            return o.get("id")
+        mid = ex.market(sym)["id"]
+        base = {"algoType": "CONDITIONAL", "symbol": mid, "side": side, "type": otype, "triggerPrice": trig,
+                "workingType": "MARK_PRICE"}
+        tries = [
+            ("algo+qty", lambda: ex.request("algoOrder", "fapiPrivate", "POST",
+                                            {**base, "quantity": qty, "reduceOnly": "true", "priceProtect": "true"})),
+            ("algo+closePosition", lambda: ex.request("algoOrder", "fapiPrivate", "POST",
+                                                      {**base, "closePosition": "true"})),
+            ("ccxt-unified", lambda: ex.create_order(sym, "market", side.lower(), float(qty), None,
+                                                     {("stopLossPrice" if otype == "STOP_MARKET" else "takeProfitPrice"): float(trig),
+                                                      "reduceOnly": True, "workingType": "MARK_PRICE"})),
+            ("legacy", lambda: ex.create_order(sym, otype, side.lower(), float(qty), None,
+                                               {"stopPrice": float(trig), "reduceOnly": True, "workingType": "MARK_PRICE"})),
+        ]
+        errs = []
+        for name, fn in tries:
+            try:
+                r = await fn()
+                if isinstance(r, dict) and r.get("algoId"):
+                    oid = f"algo:{r['algoId']}"
+                else:
+                    info = (r or {}).get("info") or {}
+                    oid = f"algo:{info['algoId']}" if info.get("algoId") else (r or {}).get("id")
+                if not oid:
+                    raise RuntimeError("لم يرجع رقم أمر")
+                if errs:
+                    log.warning(f"{otype} {sym}: نجح بطريقة {name} بعد: {errs}")
+                self.last_cond_error = None
+                return oid
+            except Exception as e:
+                errs.append(f"{name}: {str(e)[:160]}")
+        self.last_cond_error = {"ts": time.time(), "symbol": sym, "type": otype, "errors": errs}
+        raise RuntimeError(" | ".join(errs)[:600])
 
     async def _get_order(self, pos, oid):
         """حالة أمر (عادي أو شرطي): {"status": open/closed/canceled, "average": سعر التنفيذ, "filled": كمية}."""
