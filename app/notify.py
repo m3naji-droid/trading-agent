@@ -43,11 +43,17 @@ def _post(payload):
 
 def send(title: str, message: str, priority: int = 3, tags=None, force=False, throttle_key=None, throttle_sec=3600):
     """priority: 1 (هادئ) … 5 (عاجل). throttle_key يمنع تكرار نفس الإشعار."""
-    if not force and not enabled():
-        return
     if throttle_key:
         if time.time() - _last.get(throttle_key, 0) < throttle_sec:
             return
         _last[throttle_key] = time.time()
+    try:  # 🤖 نفس الإشعار إلى بوت تيليجرام (يصل كتنبيه على الجوال) — مستقل عن إعداد ntfy
+        from .tgbot import BOT
+        BOT.push(f"{title}\n{message}")
+    except Exception as e:
+        log.warning(f"tg bot push: {e}")
+    if not force and not enabled():
+        return
     payload = {"topic": topic(), "title": title, "message": message, "priority": priority, "tags": tags or []}
     threading.Thread(target=_post, args=(payload,), daemon=True).start()
+

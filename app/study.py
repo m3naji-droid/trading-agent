@@ -37,7 +37,8 @@ SAVE_RECENT_BARS = 6000    # تُحفظ في ذاكرة الأنماط إشار�
 MAX_BARS = 48              # أقصى مدة صفقة في المحاكاة (48 ساعة)
 
 # شروط اعتماد الاستراتيجية
-GATE_MIN_N, GATE_MIN_AVG, GATE_MIN_PF = 20, 0.05, 1.1
+GATE_MIN_N, GATE_MIN_AVG, GATE_MIN_PF = 50, 0.05, 1.1
+GATE_MIN_T = 2.5           # قوة الدليل الإحصائي: يمنع قبول استراتيجية نجحت بالحظ
 LIVE_MIN_N, LIVE_MIN_AVG, LIVE_MIN_T = 150, 0.10, 2.0  # 40 صفقة لا تفرّق بين الحظ والمهارة
 SUSPEND_N, SUSPEND_AVG = 15, -0.15
 
@@ -129,12 +130,13 @@ def daily_from_4h(h4):
 
 # ------------------------------------------------------------------ المحاكاة
 def _new_bucket():
-    return {"n": 0, "sum": 0.0, "wins": 0, "gw": 0.0, "gl": 0.0}
+    return {"n": 0, "sum": 0.0, "wins": 0, "gw": 0.0, "gl": 0.0, "sq": 0.0}
 
 
 def _add(b, r):
     b["n"] += 1
     b["sum"] += r
+    b["sq"] = b.get("sq", 0.0) + r * r
     if r > 0:
         b["wins"] += 1
         b["gw"] += r
@@ -192,7 +194,7 @@ def simulate_symbol(base, raw1h, raw4h, btc_e, rs_series, funding, split_ts, dar
             if recent_from is not None and t >= recent_from:
                 _add(stats[sig.strategy]["recent"], r_def)
             res = darwin.evaluate(sig.strategy, sig, m, fut, atr, simulate_trade) if darwin else {}
-            if darwin and dw:
+            if darwin and dw and t < split_ts:  # داروين يتعلم من 70% فقط: الامتحان المخفي يبقى مخفياً فعلاً
                 darwin.record(sig.strategy, res, weight=dw)
             n += 1
             champ = darwin.champion(sig.strategy) if darwin else None
@@ -223,14 +225,19 @@ def merge_stats(agg, stats, keys=("train", "test", "recent")):
     for s, st in stats.items():
         a = agg.setdefault(s, {k: _new_bucket() for k in ("train", "test", "recent")})
         for k in keys:
-            for f in ("n", "sum", "wins", "gw", "gl"):
-                a[k][f] += st[k][f]
+            for f in ("n", "sum", "wins", "gw", "gl", "sq"):
+                a[k][f] = a[k].get(f, 0.0) + st[k].get(f, 0.0)
     return agg
 
 
 def _summ(b):
     n = b["n"]
-    return {"n": n, "avg_r": b["sum"] / n if n else 0.0, "winrate": b["wins"] / n if n else 0.0,
+    avg = b["sum"] / n if n else 0.0
+    t = None
+    if n > 1 and b.get("sq"):
+        var = max(0.0, (b["sq"] - n * avg * avg) / (n - 1))
+        t = avg / ((var ** 0.5) / n ** 0.5) if var > 0 else None
+    return {"n": n, "avg_r": avg, "winrate": b["wins"] / n if n else 0.0, "t": t,
             "pf": (b["gw"] / b["gl"]) if b["gl"] > 0 else (None if b["gw"] == 0 else 99.0)}
 
 
@@ -245,10 +252,14 @@ def compute_gate(agg, old=None):
                                "train": _summ(_new_bucket()), "test": _summ(_new_bucket())}
             continue
         tr, te = _summ(a["train"]), _summ(a["test"])
-        if te["n"] >= GATE_MIN_N and te["avg_r"] >= GATE_MIN_AVG and (te["pf"] or 0) >= GATE_MIN_PF:
-            st, why = "approved", f"نجحت في المستقبل المخفي ({te['avg_r']:+.2f}R على {te['n']} صفقة)"
+        ok_ = te["n"] >= GATE_MIN_N and te["avg_r"] >= GATE_MIN_AVG and (te["pf"] or 0) >= GATE_MIN_PF
+        if ok_ and (te["t"] or 0) >= GATE_MIN_T:
+            st, why = "approved", f"نجحت في المستقبل المخفي ({te['avg_r']:+.2f}R على {te['n']} صفقة، قوة الدليل t={te['t']:.1f})"
+        elif ok_:
+            st, why = "testing", (f"رابحة في المستقبل المخفي ({te['avg_r']:+.2f}R) لكن الدليل ضعيف "
+                                  f"(t={te['t'] or 0:.1f} والمطلوب {GATE_MIN_T}) — قد يكون حظاً، تُختبر حياً")
         elif te["n"] < GATE_MIN_N:
-            st, why = "testing", f"صفقات قليلة في الفترة المخفية ({te['n']}) — تُختبر حياً"
+            st, why = "testing", f"صفقات قليلة في الفترة المخفية ({te['n']} من {GATE_MIN_N}) — تُختبر حياً"
         else:
             st, why = "rejected", f"فشلت في المستقبل المخفي ({te['avg_r']:+.2f}R) — تبقى للتعلم فقط"
         if prev.get("status") == "approved" and prev.get("source") == "live" and st != "approved":

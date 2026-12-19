@@ -35,7 +35,7 @@ from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
 from .exitaudit import ExitAudit, RULES as EXIT_RULES
 from .telegram import TelegramSignals
-from . import tgparse, tgtrack
+from . import tgparse, tgtrack, tgbot
 from .darwin import DEFAULT as GENOME_DEFAULT
 from .config import fee_for
 from .macro import Rotation
@@ -54,7 +54,7 @@ EXIT_AR = {"guard": "حارس الأرباح", "giveback": "قاعدة إرجا�
            "exchange_target": "هدف المنصة", "stop": "وقف الخسارة", "trailing": "الوقف المتحرك", "target": "الهدف", "timeout": "انتهاء المدة",
            "kill": "مفتاح الطوارئ", "regime": "تغيّر حالة السوق", "exchange_stop": "وقف المنصة",
            "emergency": "إغلاق طارئ (الخسارة تجاوزت الحد)", "protect": "إغلاق احترازي (لا وقف على المنصة)",
-           "signal": "أمر من قناة التوصيات", "signal_stop": "وقف القناة (إغلاق شمعة)"}
+           "signal": "أمر من قناة التوصيات", "manual": "إغلاق يدوي (من البوت)", "signal_stop": "وقف القناة (إغلاق شمعة)"}
 # عملات ميمية: سيولة ضعيفة وقفزات عنيفة => Spot فقط، لا عقود ولا بيع على المكشوف
 MEME_BASES = {"TRUMP", "MELANIA", "WLFI", "PEPE", "SHIB", "BONK", "WIF", "FLOKI", "PENGU", "FARTCOIN", "MEME", "TURBO",
               "POPCAT", "NEIRO", "BOME", "PNUT", "MOODENG", "SPX", "GOAT", "ACT", "BRETT", "MEW", "DOGS", "NOT", "BABYDOGE",
@@ -200,6 +200,9 @@ class Agent:
         asyncio.create_task(self.precision_loop())
         asyncio.create_task(self.tg_loop())
         asyncio.create_task(self.tg_pending_loop())
+        tgbot.BOT.handler = self.bot_command
+        asyncio.create_task(tgbot.BOT.loop())
+        asyncio.create_task(self.bot_sched_loop())
         asyncio.create_task(self.loop())
 
     async def loop(self):
@@ -261,6 +264,8 @@ class Agent:
         watch = sorted(set(self.universe) | {p["symbol"] for p in self.broker.positions.values()})
         tick = await self.spot.fetch_tickers(watch)
         self.prices = {s: float(t["last"]) for s, t in tick.items() if t.get("last")}
+        newest = max([float(t.get("timestamp") or 0) for t in tick.values()] or [0]) / 1000
+        self._data_ts = newest if newest > 0 else time.time()
 
         rec = []
         for pos, fill, pnl, *why in await self.broker.sync(self.prices):
@@ -295,8 +300,11 @@ class Agent:
             memory.log_event(f"🔁 بداية جديدة لحساب «{self.mode}»: نقطة البداية ${self.equity:,.2f} "
                              "(لا مقارنة مع قيمة الحساب السابق)")
         reason = self.risk.on_equity(self.equity)
-        if reason:
+        if reason == "WALL":
+            self._wall_alert()
+        elif reason:
             await self.kill(reason, manual=False)
+        self._wall_dd_check()
 
         await self.refresh_derivatives()
         sem = asyncio.Semaphore(3)  # تحليل 3 عملات بالتوازي فقط لتوفير الذاكرة
@@ -550,7 +558,7 @@ class Agent:
                     notify.send("🛡️ استراتيجية جديدة معتمدة", f"«{STRATEGY_AR[st_]}» أثبتت نفسها حياً بدليل قوي.", tags=["shield"])
             memory.kv_set("gate", self.gate)
         if (not self.running or self.risk.frozen or self.market_risk_off or self.pretrain_status == "pending"
-                or self.mood.blackout()):
+                or self.mood.blackout() or self.data_stale()):
             return
         if not self.fresh_candle():
             return  # الدخول فقط فور إغلاق الشمعة — كما في الاختبار التاريخي
@@ -790,9 +798,48 @@ class Agent:
                 "volconfirm": "💥 اختراق بلا حجم كافٍ (علاج تلقائي)",
                 "trend": "🧭 عكس اتجاه السوق (4 ساعات)", "cost": "💸 التكاليف تأكل الربح (وقف قريب جداً)"}
 
+    # ================================================================ 🧱 جدار المخاطرة
+    STALE_SEC = 300
+
+    def data_stale(self):
+        """بيانات الأسعار متأخرة/معطلة => لا صفقات جديدة."""
+        ts = getattr(self, "_data_ts", None)
+        return ts is not None and time.time() - ts > self.STALE_SEC
+
+    def _wall_alert(self):
+        memory.log_event(f"🧱 جدار المخاطرة: {self.risk.frozen_reason}", "warn")
+        notify.send("🧱 جدار المخاطرة", self.risk.frozen_reason + "\nالصفقات المفتوحة تبقى محمية بوقفها.",
+                    priority=4, tags=["bricks"])
+
+    def _wall_dd_limit(self):
+        """حد التراجع الكلي = 1.5× أسوأ تراجع متوقع (مونت كارلو 95%) — بين 10% و35%."""
+        if time.time() - getattr(self, "_mc_t", 0) > 3600:
+            self._mc_t = time.time()
+            try:
+                mc = performance.monte_carlo(self.mode, n_paths=500)
+                self._mc_ref = mc.get("dd_p95") if mc.get("ready") else None
+            except Exception:
+                self._mc_ref = None
+        ref = getattr(self, "_mc_ref", None) or 0.15
+        from .risk import WALL_DD_MULT
+        return min(0.35, max(0.10, WALL_DD_MULT * ref)), ref
+
+    def _wall_dd_check(self):
+        if self.risk.frozen or self.equity <= 0:
+            return
+        lim, ref = self._wall_dd_limit()
+        dd = self.risk.total_dd(self.equity)
+        if dd >= lim:
+            self.risk.freeze(f"🧱 التراجع الكلي {dd:.1%} من القمة تجاوز {lim:.0%} (1.5× أسوأ تراجع متوقع {ref:.0%}) — "
+                             "متوقف حتى تأذن (زر رفع التجميد أو أمر «تشغيل» في البوت)", manual=True)
+            memory.log_event(self.risk.frozen_reason, "error")
+            notify.send("🧱 توقف الوكيل: تراجع كبير", self.risk.frozen_reason, priority=5, tags=["rotating_light"])
+
     def why_not(self):
         items = []
         add = lambda icon, text, level="info": items.append({"icon": icon, "text": text, "level": level})
+        if self.data_stale():
+            add("📡", f"بيانات الأسعار متأخرة منذ {int(time.time() - self._data_ts)} ثانية — لا صفقات جديدة حتى تعود", "stop")
         if not self.running:
             add("⏸️", "الدخول في صفقات جديدة متوقف يدوياً (زر التشغيل في الإعدادات)", "stop")
         if self.risk.frozen:
@@ -1126,6 +1173,241 @@ class Agent:
                                      "لا يُحسب ربحاً أو خسارة للوكيل")
         self._eq_prev, self._agent_prev = self.equity, agent
 
+
+    # ================================================================ 🤖 بوت تيليجرام
+    HELP = ("🤖 أوامر الوكيل:\n\n"
+            "الحالة — الرصيد وربح اليوم وهل يعمل\n"
+            "الصفقات — الصفقات المفتوحة الآن\n"
+            "إيقاف — إيقاف كل الصفقات الجديدة (المفتوحة تبقى محمية)\n"
+            "تشغيل — استئناف التداول\n"
+            "إيقاف القناة / تشغيل القناة — توصيات تيليجرام فقط\n"
+            "أغلق BTC — إغلاق صفقة (يطلب تأكيداً)\n"
+            "أغلق الكل — إغلاق كل الصفقات (يطلب تأكيداً)\n"
+            "المخاطرة 1 — مخاطرة التوصيات: 0.5 أو 1 أو 2\n"
+            "التقرير — هل القناة نافعة؟\n"
+            "الملخص — ملخص الصباح الآن")
+
+    @staticmethod
+    def _norm(t):
+        t = t.strip().lstrip("/").lower()
+        for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي"), ("ـ", "")):
+            t = t.replace(a, b)
+        return " ".join(t.split())
+
+    async def bot_command(self, text):
+        t = self._norm(text)
+        cf = getattr(self, "_bot_confirm", None)
+        if t in ("تاكيد", "نعم", "confirm", "yes"):
+            if not cf or time.time() > cf["exp"]:
+                return "لا يوجد أمر ينتظر التأكيد (أو انتهت الدقيقة)."
+            self._bot_confirm = None
+            return await self._bot_exec(cf)
+        self._bot_confirm = None
+        if t in ("مساعده", "help", "start", "الاوامر", "اوامر"):
+            return self.HELP
+        if t in ("الحاله", "حاله", "status", "الرصيد", "رصيد"):
+            return self.bot_status()
+        if t in ("الصفقات", "صفقات", "positions"):
+            return self.bot_positions()
+        if t in ("ايقاف", "stop", "توقف", "اوقف"):
+            self.risk.freeze("⏸️ إيقاف من بوت تيليجرام", manual=True)
+            memory.log_event("⏸️ إيقاف كل الصفقات الجديدة من بوت تيليجرام", "warn")
+            return "⏸️ تم الإيقاف: لا صفقات جديدة (من الوكيل أو القناة).\nالصفقات المفتوحة تبقى محمية بوقفها.\nللاستئناف اكتب: تشغيل"
+        if t in ("تشغيل", "start trading", "استئناف", "resume"):
+            was = self.risk.frozen_reason if self.risk.frozen else ""
+            self.risk.unfreeze()
+            self.running = True
+            memory.kv_set("running", True)
+            memory.log_event("▶️ استئناف التداول من بوت تيليجرام" + (f" (كان: {was})" if was else ""), "warn")
+            return "▶️ تم التشغيل." + (f"\nكان متوقفاً بسبب: {was}" if was else "")
+        if t in ("ايقاف القناه", "اوقف القناه"):
+            self.tg.set(enabled=False)
+            memory.log_event("📨 تنفيذ توصيات القناة: متوقف (من البوت)")
+            return "📨 أُوقف تنفيذ توصيات القناة. (التتبع الافتراضي مستمر)"
+        if t in ("تشغيل القناه",):
+            if not self.tg.cfg.get("channel"):
+                return "لم تُختر قناة بعد — من لوحة التحكم: الإعدادات ← توصيات تيليجرام."
+            self.tg.set(enabled=True, paused=None, since=time.time())
+            memory.log_event("📨 تنفيذ توصيات القناة: مُفعّل (من البوت)")
+            return "📨 تم تشغيل تنفيذ توصيات القناة من الآن."
+        if t.startswith("المخاطره") or t.startswith("مخاطره"):
+            try:
+                v = float(t.split()[-1].replace("%", "").replace("٫", "."))
+            except Exception:
+                return "اكتب مثلاً: المخاطرة 1"
+            if v not in (0.5, 1.0, 2.0):
+                return "القيم المسموحة: 0.5 أو 1 أو 2"
+            self.tg.set(risk=v / 100)
+            return f"🎯 مخاطرة كل توصية الآن {v:g}% (~{self.equity * v / 100:.2f}$ لو ضُرب الوقف)"
+        if t in ("التقرير", "تقرير", "report"):
+            return self.bot_channel_report()
+        if t in ("الملخص", "ملخص", "brief"):
+            return self.bot_brief()
+        if t in ("اغلق الكل", "اقفل الكل", "close all"):
+            n = len(self.broker.positions)
+            if not n:
+                return "لا توجد صفقات مفتوحة."
+            self._bot_confirm = {"act": "close_all", "exp": time.time() + 60}
+            return f"⚠️ سيُغلق {n} صفقات بسعر السوق الآن.\nاكتب «تأكيد» خلال دقيقة."
+        if t.startswith("اغلق ") or t.startswith("اقفل ") or t.startswith("close "):
+            base = text.strip().split()[-1].upper().replace("/USDT", "").replace("USDT", "")
+            pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
+            if not pos:
+                return f"لا توجد صفقة مفتوحة على {base}."
+            px = self.prices.get(pos["symbol"], pos["entry"])
+            d = 1 if pos["side"] == "long" else -1
+            up = (px - pos["entry"]) * pos["qty"] * d + pos.get("realized", 0.0)
+            self._bot_confirm = {"act": "close", "id": pos["id"], "exp": time.time() + 60}
+            return f"⚠️ إغلاق {base} الآن ({up:+.2f}$)؟\nاكتب «تأكيد» خلال دقيقة."
+        return "لم أفهم 🤔 — اكتب «مساعدة» لقائمة الأوامر."
+
+    async def _bot_exec(self, cf):
+        if cf["act"] == "close_all":
+            n = 0
+            for pos in list(self.broker.positions.values()):
+                await self._close(pos, self.prices.get(pos["symbol"], pos["entry"]), "manual")
+                n += 1
+            memory.log_event(f"🤖 أُغلقت {n} صفقات بأمر من بوت تيليجرام", "warn")
+            return f"✅ أُغلقت {n} صفقات.\n(التداول الجديد مستمر — لإيقافه اكتب: إيقاف)"
+        if cf["act"] == "close":
+            pos = self.broker.positions.get(cf["id"])
+            if not pos:
+                return "الصفقة أُغلقت بالفعل."
+            await self._close(pos, self.prices.get(pos["symbol"], pos["entry"]), "manual")
+            memory.log_event(f"🤖 أُغلقت {pos['symbol']} بأمر من بوت تيليجرام", "warn")
+            return f"✅ أُغلقت {pos['symbol']}."
+        return "أمر غير معروف."
+
+    def _upnl(self, pos):
+        px = self.prices.get(pos["symbol"], pos["entry"])
+        d = 1 if pos["side"] == "long" else -1
+        return (px - pos["entry"]) * pos["qty"] * d + pos.get("realized", 0.0), px
+
+    def _day_closed(self, since):
+        c = memory._conn()
+        try:
+            rows = c.execute("SELECT strategy, pnl FROM trades WHERE mode=? AND shadow=0 AND closed>=?",
+                             (self.mode, since)).fetchall()
+        finally:
+            c.close()
+        return [(r[0], r[1] or 0.0) for r in rows]
+
+    def _state_line(self):
+        if self.risk.frozen:
+            return f"🔴 متوقف: {self.risk.frozen_reason}"
+        if self.data_stale():
+            return "🟠 بيانات الأسعار متأخرة — لا صفقات جديدة"
+        if not self.running:
+            return "🟡 صفقات الوكيل الجديدة متوقفة (من لوحة التحكم)"
+        return "🟢 يعمل"
+
+    def bot_status(self):
+        day0 = datetime.now(performance.LOCAL_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        cl = self._day_closed(day0)
+        up = sum(self._upnl(p)[0] for p in self.broker.positions.values())
+        mode = {"live": "💰 حقيقي", "testnet": "🎓 تجريبي", "paper": "🧪 محاكاة"}.get(self.mode, self.mode)
+        tgc = self.tg.cfg
+        return (f"{self._state_line()}\n{mode} · الرصيد {self.equity:,.2f}$\n"
+                f"اليوم: صفقات مغلقة {len(cl)} · صافي {sum(p for _, p in cl):+.2f}$\n"
+                f"مفتوحة: {len(self.broker.positions)} · ربح/خسارة الآن {up:+.2f}$\n"
+                f"📨 القناة: {'🟢 تنفيذ' if tgc.get('enabled') and not tgc.get('paused') else '⚪ تتبع فقط'}"
+                f"{' — ' + tgc['paused'] if tgc.get('paused') else ''}")
+
+    def bot_positions(self):
+        if not self.broker.positions:
+            return "لا توجد صفقات مفتوحة."
+        out = []
+        for pos in self.broker.positions.values():
+            up, px = self._upnl(pos)
+            src = "📨" if pos.get("strategy") == "telegram" else "🤖"
+            r = up / pos["risk_usd"] if pos.get("risk_usd") else 0
+            out.append(f"{src} {'🟢' if pos['side'] == 'long' else '🔴'} {pos['symbol'].split('/')[0]} "
+                       f"{'عقود x' + str(pos['leverage']) if pos['market'] == 'futures' else 'سبوت'}\n"
+                       f"   {up:+.2f}$ ({r:+.2f}R) · دخول {pos['entry']:.6g} · الآن {px:.6g}\n"
+                       f"   وقف {pos['stop']:.6g} · هدف {pos['target']:.6g}")
+        return "\n\n".join(out)
+
+    def bot_channel_report(self):
+        r = self.tg_report()
+        st, P = r["stats"], r["paper"]
+        ch = r.get("channel") or "القناة"
+        lines = [f"📨 تقرير «{ch}»", "", st["verdict_text"], ""]
+        if st["n"]:
+            lines += [f"صفقات منفّذة: {st['n']} (رابحة {st['wins']} / خاسرة {st['losses']})",
+                      f"صافي الربح: {st['pnl']:+.2f}$ · متوسط الصفقة {st['avg_pnl']:+.2f}$ ({st['avg_r']:+.2f}R)"]
+            if st["sub_cost"]:
+                lines.append(f"بعد خصم الاشتراك: {st['net_after_sub']:+.2f}$")
+        if P["total"]:
+            lines += ["", f"🧪 التتبع الافتراضي: {P['total']} توصية · منتهية {P['closed']} · مجموع {P['sum_r']:+.2f}R",
+                      f"   (لو خاطرت 1% لكل توصية: {P['sum_r']:+.1f}% على المحفظة)"]
+            if P["reach"]:
+                lines.append("   وصلت للهدف 1: " + f"{P['reach'][0]}/{P['entered']}" +
+                             (f" · الهدف 2: {P['reach'][1]}/{P['entered']}" if len(P["reach"]) > 1 else ""))
+            W = P.get("their") or {}
+            if W.get("both_n"):
+                lines.append(f"⚖️ بالوقف {W['ours_sum']:+.2f}R مقابل طريقتهم {W['theirs_sum']:+.2f}R (أعمق تراجع لهم {W['worst_mae']:.2f}R)")
+            if P["claims"]:
+                lines.append(f"🕵️ ادعاءات: صادقة {P['claims_true']} · مبالغ فيها {P['claims_false']} · خسائر لم تُعلن {P['silent_losses']}")
+            op = P.get("op") or {}
+            if op and any(op[k]["n"] for k in ("agree", "neutral", "against")):
+                lines.append("🤖 رأي الوكيل: " + " · ".join(
+                    f"{tgtrack.OP_AR[k]} {op[k]['n']} ({op[k]['avg']:+.2f}R)" for k in ("agree", "neutral", "against") if op[k]["n"]))
+                lines.append("   الفلتر: " + op["filter"]["text"])
+        return "\n".join(lines)
+
+    def bot_brief(self):
+        now = time.time()
+        cl = self._day_closed(now - 86400)
+        ag = [p for s_, p in cl if s_ != "telegram"]
+        tgp = [p for s_, p in cl if s_ == "telegram"]
+        rows = memory.equity_rows(self.mode, 26 * 3600)
+        old = next((r["value"] for r in rows if r["ts"] >= now - 86400), None)
+        ch = f" ({(self.equity / old - 1) * 100:+.2f}%)" if old else ""
+        L = [f"☀️ صباح الخير — ملخص آخر 24 ساعة", "", self._state_line(),
+             f"💼 الرصيد {self.equity:,.2f}$" + ch,
+             f"🤖 صفقات الوكيل المغلقة: {len(ag)} · {sum(ag):+.2f}$",
+             f"📨 صفقات القناة المغلقة: {len(tgp)} · {sum(tgp):+.2f}$"]
+        if self.broker.positions:
+            L += ["", "📂 المفتوحة الآن:"]
+            for pos in self.broker.positions.values():
+                up, _ = self._upnl(pos)
+                L.append(f"   {pos['symbol'].split('/')[0]} {'شراء' if pos['side'] == 'long' else 'بيع'} {up:+.2f}$")
+        btc = self.analysis.get("BTC/USDT") or {}
+        if btc:
+            L += ["", f"🌍 السوق: البيتكوين {btc.get('price', 0):,.0f}$ · {btc.get('label', '')}"]
+        lg = [x for x in (memory.kv_get("tg_log", []) or []) if x.get("ts", 0) >= now - 86400]
+        if lg:
+            L.append(f"📥 توصيات القناة: {len(lg)} · نُفّذت {sum(1 for x in lg if x.get('status') == 'done')}")
+        ch_ev = [e for e in memory.events(400) if e["ts"] >= now - 86400 and e["level"] == "learn"]
+        if ch_ev:
+            L += ["", f"🧠 ما غيّره الوكيل في نفسه ({len(ch_ev)}):"] + [f"   • {e['msg'][:110]}" for e in ch_ev[:3]]
+        warn = [e for e in memory.events(400) if e["ts"] >= now - 86400 and e["level"] in ("error",)]
+        if warn:
+            L += ["", f"⚠️ تنبيهات ({len(warn)}):"] + [f"   • {e['msg'][:110]}" for e in warn[:3]]
+        if getattr(self, "_studying", False):
+            L.append(f"\n📚 الدراسة: {len(self.study.get('done', []))} عملة منتهية")
+        return "\n".join(L)
+
+    async def bot_sched_loop(self):
+        """ملخص الصباح 8:00 يومياً، وتقرير القناة كل جمعة 9:00 (بتوقيتك)."""
+        await asyncio.sleep(40)
+        while True:
+            try:
+                if tgbot.BOT.bound:
+                    loc = datetime.now(performance.LOCAL_TZ)
+                    day = loc.strftime("%Y-%m-%d")
+                    if loc.hour >= 8 and memory.kv_get("brief_day") != day and tgbot.BOT.cfg.get("brief", True):
+                        memory.kv_set("brief_day", day)
+                        await tgbot.BOT.send(self.bot_brief())
+                    wk = loc.strftime("%G-W%V")
+                    if loc.weekday() == 4 and loc.hour >= 9 and memory.kv_get("tg_week") != wk and \
+                            (self.tg.cfg.get("channel") or memory.kv_get("tg_tracks")):
+                        memory.kv_set("tg_week", wk)
+                        await tgbot.BOT.send("📅 تقرير الجمعة\n\n" + self.bot_channel_report())
+            except Exception as e:
+                log.warning(f"bot sched: {e}")
+            await asyncio.sleep(60)
+
     # ================================================================ 📨 توصيات تيليجرام
     TG_MAX_AGE = 180        # لا تُنفّذ توصية عمرها أكثر من 3 دقائق
     TG_ZONE_TOL = 0.015     # ابتعاد مسموح عن منطقة الدخول
@@ -1210,7 +1492,7 @@ class Agent:
         for t in tracks[:60]:
             px = self.prices.get(f"{t['sym']}/USDT")
             tl.append({k_: t.get(k_) for k_ in ("id", "ts", "sym", "side", "state", "result", "hits", "touched", "claim", "parsed", "entry")}
-                      | {"n_t": len(t.get("targets") or []), "r": tgtrack.live_r(t, px) if px and t.get("entry") else t.get("r"),
+                      | {"op": t.get("op"), "op_why": t.get("op_why"), "n_t": len(t.get("targets") or []), "r": tgtrack.live_r(t, px) if px and t.get("entry") else t.get("r"),
                          "w_r": tgtrack.w_live_r(t, px) if px and t.get("entry") else t.get("w_r"), "w_state": t.get("w_state"),
                          "w_res_ar": tgtrack.W_RES_AR.get(t.get("w_result"), ""), "w_mae": t.get("w_mae"),
                          "res_ar": tgtrack.RES_AR.get(t.get("result"), "")})
@@ -1349,6 +1631,36 @@ class Agent:
         memory.kv_set("tg_day", {"d": day, "n": n + 1})
 
     # ---------------------------------------------------------------- 🧪 التتبع الافتراضي + 🕵️ الادعاءات
+    def _tg_opinion(self, sym, side):
+        """🤖 رأي الوكيل بأدواته: اتجاه العملة (عدة أطر)، اتجاه البيتكوين، حالة السوق، التشبع."""
+        a = self.analysis.get(sym)
+        if not a:
+            return None, ["العملة خارج قائمة تحليل الوكيل"]
+        d = 1 if side == "long" else -1
+        score, why = 0.0, []
+        mtf = a.get("mtf") or 0
+        if mtf:
+            score += 1 if mtf == d else -1
+            why.append(f"اتجاه العملة {'مع' if mtf == d else 'ضد'} التوصية")
+        btc = getattr(self, "_btc_mtf", 0) or 0
+        if btc and sym != "BTC/USDT":
+            score += 0.5 if btc == d else -0.5
+            why.append(f"البيتكوين {'يدعم' if btc == d else 'يعاكس'}")
+        reg = a.get("regime")
+        if reg == HIGH_RISK:
+            score -= 1
+            why.append("السوق في حالة خطر عالٍ")
+        elif reg in (TREND_UP, TREND_DOWN):
+            ok = (reg == TREND_UP) == (d == 1)
+            score += 0.5 if ok else -0.5
+            why.append(f"الحالة: {a.get('label', reg)}")
+        rsi = a.get("rsi") or 50
+        if (d == 1 and rsi >= 75) or (d == -1 and rsi <= 25):
+            score -= 0.5
+            why.append(f"RSI {rsi:.0f} متشبع")
+        op = "agree" if score >= 1 else "against" if score <= -1 else "neutral"
+        return op, why
+
     async def _tg_track_add(self, msg, p):
         tracks = memory.kv_get("tg_tracks", []) or []
         old = next((t for t in tracks if t["id"] == msg["id"]), None)
@@ -1364,6 +1676,8 @@ class Agent:
         else:
             tr = tgtrack.new_track(msg["id"], msg["ts"], p, price, k)
         tr["parsed"] = tgparse.describe(p)
+        tr["op"], tr["op_why"] = self._tg_opinion(f"{p['symbol']}/USDT", p["side"])
+        msg["op"] = tr["op"]
         tracks = [t for t in tracks if t["id"] != msg["id"]]
         tracks.insert(0, tr)
         memory.kv_set("tg_tracks", tracks[:300])
@@ -1619,6 +1933,10 @@ class Agent:
             return skip(f"التنفيذ موقوف تلقائياً: {cfg['paused']}")
         if not p["stop"]:
             return skip("🛡️ توصية بلا وقف خسارة — لا تُنفّذ (حماية ثابتة)")
+        if msg.get("op") == "against" and cfg.get("agent_filter", True):
+            ev = tgtrack.filter_evidence(memory.kv_get("tg_tracks", []) or [])
+            if ev["active"]:
+                return skip("🤖 الوكيل يخالف هذه التوصية، والأرقام أثبتت أن التوصيات التي يخالفها تخسر — تُتابع على الورق فقط")
         if not hasattr(self, "_open_lock"):
             self._open_lock = asyncio.Lock()
         async with self._open_lock:
@@ -1642,6 +1960,8 @@ class Agent:
         """يرجع سبب التجاوز (نص) أو None عند التنفيذ أو إنشاء أمر انتظار."""
         if self.risk.frozen:
             return f"التداول مجمّد: {self.risk.frozen_reason}"
+        if self.data_stale():
+            return "📡 بيانات الأسعار متأخرة — لا صفقات جديدة"
         if len(self.broker.positions) >= settings.max_open_positions:
             return "الحد الأقصى للصفقات المفتوحة"
         lim = self._tg_limits(from_pending)
@@ -1837,7 +2157,8 @@ class Agent:
                                  "closed": time.time(), "mode": self.mode, "shadow": 0})
         if not tg_:
             self.learner.update(pos["strategy"], pos["regime"], r, weight=1.0)
-        self.risk.on_close(r)
+        if self.risk.on_close(r) == "WALL":
+            self._wall_alert()
         icon = "✅" if pnl > 0 else "🔻"
         memory.log_event(f"{icon} إغلاق {pos['symbol']} عبر {EXIT_AR.get(reason, reason)}: "
                          f"{pnl:+.2f}$ ({r:+.2f}R)", "trade")
@@ -1953,14 +2274,18 @@ class Agent:
         """
         self.pretrain_status = "running" if not self.pretrained else "done"
         st = self.study
-        if st.get("version") != 2:
-            # بداية جديدة: مسح الدراسة القديمة القصيرة (6 أسابيع) وإعادة التعلم من سنتين
+        if st.get("version") != 3:
+            # v3: داروين لا يرى الامتحان المخفي (كان يتعلم منه = تسرّب) + بوابة بقوة دليل إحصائي => إعادة الدراسة مرة واحدة
             with memory._lock, memory._conn() as c:
                 c.execute("DELETE FROM trades WHERE mode='pretrain'")
             self.learner.reset()
-            st = self.study = {"version": 2, "done": [], "agg": {}, "started": time.time()}
+            memory.kv_set("darwin", {})
+            memory.kv_set("darwin_history", [])
+            self.darwin = Darwin(list(STRATEGIES))
+            st = self.study = {"version": 3, "done": [], "agg": {}, "started": time.time()}
             memory.kv_set("study", st)
-            memory.log_event("📚 بدء دراسة سنتين من تاريخ كل عملة + الاختبار على المستقبل المخفي (تعمل في الخلفية)", "learn")
+            memory.log_event("📚 إعادة الدراسة بقواعد أنظف: داروين يتعلم من 70% فقط والامتحان المخفي يبقى مخفياً فعلاً، "
+                             "والاعتماد يحتاج 50 صفقة وقوة دليل t≥2.5 (تعمل في الخلفية، والاعتمادات الحالية تبقى حتى تنتهي)", "learn")
         st.setdefault("meme_done", [])
         st.setdefault("agg_meme", {})
         todo = [s_ for s_ in self.universe
@@ -2361,6 +2686,7 @@ class Agent:
             "precision": self.precision.summary(),
             "autopsy": self.autopsy.summary(),
             "tg": self.tg_summary(),
+            "bot": tgbot.BOT.summary(),
             "exit_audit": self.exit_audit.summary(),
             "rotation": self.rotation.summary(),
             "why": self.why_not(),

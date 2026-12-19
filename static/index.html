@@ -221,6 +221,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
   <div class="card" data-k="tgo"><h2>⏳ صفقات مفتوحة الآن</h2><div id="tgo"></div><div id="tgw"></div></div>
   <div class="card" data-k="tgp"><h2>🧪 التتبع الافتراضي لكل توصية</h2><div id="tgp"></div></div>
   <div class="card" data-k="tgc"><h2>🕵️ هل القناة صادقة؟</h2><div id="tgc"></div></div>
+  <div class="card" data-k="tgop"><h2>🤖 رأي الوكيل في التوصيات</h2><div id="tgop"></div></div>
   <div class="card" data-k="tgl"><h2>📋 الصفقات المغلقة</h2>
     <div class="filters"><select id="tg-f" onchange="renderTGT()"><option value="">كل النتائج</option><option value="w">✅ رابحة</option><option value="l">🔻 خاسرة</option></select></div>
     <div id="tgl"></div></div>
@@ -271,6 +272,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
 <section class="tab" id="t-set">
   <div class="jump" id="j-set"></div>
   <div class="card" id="sec-bn" data-k="bn"><h2>🔗 ربط Binance</h2><div id="bn"><div class="sk"></div><div class="sk s2"></div></div></div>
+  <div class="card" id="sec-bot" data-k="bot"><h2>🤖 بوت تيليجرام (أوامر وإشعارات)</h2><div id="bot"><div class="sk"></div></div></div>
   <div class="card" id="sec-tg" data-k="tg"><h2>📨 توصيات تيليجرام</h2><div id="tg"><div class="sk"></div></div></div>
   <div class="card" id="sec-ctl" data-k="ctl"><h2>التحكم</h2>
     <div class="btns">
@@ -485,17 +487,39 @@ function renderTGT(){const R=TGR;if(!R)return;const st=R.stats,sg=x=>(x>=0?'+':'
    ${W.both_n?`<div class="reasons">على نفس ${W.both_n} توصية انتهت بالطريقتين: طريقتنا <b class="num ${W.ours_sum>=0?'up':'dn'}">${sg(W.ours_sum)}R</b> مقابل طريقتهم <b class="num ${W.theirs_sum>=0?'up':'dn'}">${sg(W.theirs_sum)}R</b> — ${W.ours_sum>=W.theirs_sum?'✅ الوقف أفضل مع هذه القناة':'⚠️ الصبر كان أفضل حتى الآن (لكن مع تراجع أعمق ومخاطرة غير محدودة)'}</div>`:''}
    <div class="reasons mut">«أعمق تراجع» = أسوأ خسارة مؤقتة كنت ستتحملها بطريقتهم (−3R = ثلاثة أضعاف خسارة الوقف).</div></div>`})()+
   `<div class="reasons mut">لم تصل لمنطقة الدخول: ${P.no_fill} · انطلقت دون دخول: ${P.missed} · غير صالحة: ${P.bad} · ما زالت جارية: ${P.open}</div>`+
-  (R.tracks||[]).map(t=>`<details style="margin-top:6px"><summary>${t.state==='open'?'⏳':t.r==null?'⚪':t.r>0?'✅':'🔻'} <b>${tgEsc(t.sym)}</b> ${t.side==='long'?'شراء':'بيع'} · ${t.entry!=null?`أهداف <span class="num">${t.hits}/${t.n_t}</span>`:''} ${t.r!=null?`· <b class="num ${t.r>=0?'up':'dn'}">${sg(t.r)}R</b>`:''} <span class="mut">· ${ago(t.ts)}</span></summary><div class="reasons">${tgEsc(t.parsed)}<br>طريقتنا: ${t.state==='open'?'جارية الآن':tgEsc(t.res_ar)}${t.r!=null?` (${sg(t.r)}R)`:''}${t.w_state?`<br>طريقتهم: ${t.w_state==='open'?'جارية':tgEsc(t.w_res_ar)}${t.w_r!=null?` (${sg(t.w_r)}R)`:''}${t.w_mae?` · أعمق تراجع ${f2(t.w_mae)}R`:''}`:''}</div></details>`).join('')
+  (R.tracks||[]).map(t=>`<details style="margin-top:6px"><summary>${t.state==='open'?'⏳':t.r==null?'⚪':t.r>0?'✅':'🔻'} ${t.op==='agree'?'🤖✅':t.op==='against'?'🤖❌':''} <b>${tgEsc(t.sym)}</b> ${t.side==='long'?'شراء':'بيع'} · ${t.entry!=null?`أهداف <span class="num">${t.hits}/${t.n_t}</span>`:''} ${t.r!=null?`· <b class="num ${t.r>=0?'up':'dn'}">${sg(t.r)}R</b>`:''} <span class="mut">· ${ago(t.ts)}</span></summary><div class="reasons">${tgEsc(t.parsed)}${t.op?`<br>رأي الوكيل: ${({agree:'يوافق ✅',neutral:'محايد ➖',against:'يخالف ❌'})[t.op]} — ${tgEsc((t.op_why||[]).join('، '))}`:''}<br>طريقتنا: ${t.state==='open'?'جارية الآن':tgEsc(t.res_ar)}${t.r!=null?` (${sg(t.r)}R)`:''}${t.w_state?`<br>طريقتهم: ${t.w_state==='open'?'جارية':tgEsc(t.w_res_ar)}${t.w_r!=null?` (${sg(t.w_r)}R)`:''}${t.w_mae?` · أعمق تراجع ${f2(t.w_mae)}R`:''}`:''}</div></details>`).join('')
   :'<div class="reasons">لا توصيات بعد — تبدأ من أول توصية تصل.</div>');
  $('tgc').innerHTML=`<div class="reasons">عندما تكتب القناة «تحقق الهدف ✅»، يقارن الوكيل ادعاءها بما حدث فعلاً في السوق.</div>`+
   (P.claims?`<div class="grid" style="margin-top:8px">${k('ادعاءات',P.claims)+k('صادقة ✅',P.claims_true,'up')+k('مبالغ فيها ❌',P.claims_false,P.claims_false?'dn':'')+k('خسائر لم تعلنها القناة',P.silent_losses,P.silent_losses?'dn':'')}</div>`+
   (P.false_list.length?`<div class="reasons dn" style="margin-top:6px">${P.false_list.map(x=>`${tgEsc(x.sym)}: ادّعت ${x.claim===99?'كل الأهداف':'الهدف '+x.claim} والسوق وصل فعلياً ${x.hits}`).join('<br>')}</div>`:'')
   :`<div class="reasons mut">لا ادعاءات بعد${P.silent_losses?` · خسائر لم تعلنها القناة: ${P.silent_losses}`:''}</div>`);
+ const OPm=P.op||{};
+ $('tgop').innerHTML=`<div class="reasons">يحلل الوكيل كل توصية بأدواته (اتجاه العملة على عدة أطر، اتجاه البيتكوين، حالة السوق، التشبع) ويقول رأيه. إذا أثبتت الأرقام أن التوصيات التي يخالفها تخسر، يتجاوزها تلقائياً.</div>`+
+  (OPm.agree?`<div class="grid" style="margin-top:8px">${[['agree','🤖✅ يوافق'],['neutral','🤖➖ محايد'],['against','🤖❌ يخالف']].map(([k_,l])=>k(l+` (${OPm[k_].n})`,OPm[k_].n?sg(OPm[k_].avg)+'R':'—',OPm[k_].n?(OPm[k_].avg>=0?'up':'dn'):'')).join('')}</div>
+  <div class="ev" style="margin-top:8px"><b>الفلتر التلقائي:</b> <span class="reasons">${tgEsc(OPm.filter.text)}</span></div>`:'');
  const ic2={done:'✅',skip:'⏭️',error:'⚠️',wait:'⏳'};
  $('tgs').innerHTML=`<div class="reasons">وصلت <b class="num">${st.signals}</b> توصية · نُفّذت <b class="num up">${st.executed}</b> · تُجووزت <b class="num">${st.skipped}</b></div>`+
   (st.skip_reasons.length?`<div class="reasons mut" style="margin-top:4px">أسباب التجاوز: ${st.skip_reasons.map(([r,n])=>`${tgEsc(r)} (${n})`).join(' · ')}</div>`:'')+
   (R.log.length?R.log.map(m=>`<details style="margin-top:6px"><summary>${ic2[m.status]||'💬'} ${tgEsc(m.parsed)} <span class="mut">· ${ago(m.ts)}</span></summary><div class="reasons"><b>${tgEsc(m.note)}</b><br><span style="white-space:pre-wrap">${tgEsc(m.text)}</span></div></details>`).join(''):'<div class="reasons">لا توصيات بعد — تبدأ من لحظة التشغيل</div>');
 }
+let BOT_BUSY=false,BOT_ERR='';
+async function botAct(action,extra={}){BOT_BUSY=true;BOT_ERR='';renderBot();
+ try{await api('/api/bot',{method:'POST',body:JSON.stringify({action,...extra})});if(action==='test'||action==='brief_now')alert('✅ أُرسلت — افتح محادثة البوت في تيليجرام')}
+ catch(e){BOT_ERR=e&&e.message?e.message:'خطأ'}BOT_BUSY=false;await refresh();renderBot()}
+function renderBot(){if(!S||!$('bot'))return;const b=S.bot||{};let h='';
+ const err=BOT_ERR?`<div class="reasons dn">⚠️ ${tgEsc(BOT_ERR)}</div>`:'',busy=BOT_BUSY?'<div class="reasons">⏳ لحظة…</div>':'';
+ if(!b.set){h=`<div class="reasons">بوت خاص بك تكتب له أوامر قصيرة (الحالة، الصفقات، إيقاف، أغلق…) ويرد فوراً، وتصلك منه كل الإشعارات كتنبيه على الجوال + ملخص الصباح 8:00 + تقرير القناة كل جمعة.</div>`+
+  info(`<b>إنشاء البوت (مجاني، دقيقتان):</b><br>1) افتح تيليجرام وابحث عن <b dir="ltr">@BotFather</b> (عليه علامة ✔️ زرقاء) ← Start.<br>2) أرسل له: <b dir="ltr">/newbot</b><br>3) يسألك عن اسم: اكتب مثلاً <b>وكيلي</b><br>4) يسألك عن اسم مستخدم ينتهي بـ bot: اكتب مثلاً <b dir="ltr">majed_agent_bot</b> (إن كان مأخوذاً جرّب اسماً آخر).<br>5) يرسل لك رسالة فيها <b>التوكن</b> مثل <span dir="ltr">123456789:AAH…</span> — اضغط عليه مطولاً ← Copy.<br>6) ألصقه هنا ← حفظ.`,'📖 الخطوات بالتفصيل')+
+  `<input id="bott" placeholder="التوكن من BotFather" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-size:13px"><div class="btns"><button class="pri" onclick="botAct('token',{token:$('bott').value})">💾 حفظ</button></div>`}
+ else if(!b.bound){h=`<div class="ev"><b>الخطوة الأخيرة: الربط</b><div class="reasons">1) افتح تيليجرام وابحث عن <b dir="ltr">@${tgEsc(b.username)}</b> ← اضغط <b>Start</b><br>2) أرسل له هذا الرمز:</div>
+   <div style="font-size:28px;letter-spacing:6px;text-align:center;margin:10px 0" class="num" dir="ltr">${b.code}</div>
+   <div class="btns"><button onclick="navigator.clipboard.writeText('${b.code}').then(()=>alert('✅ نُسخ الرمز'))">📋 نسخ الرمز</button><a class="btn" href="https://t.me/${tgEsc(b.username)}" target="_blank" rel="noopener"><button>فتح البوت</button></a></div>
+   <div class="reasons mut">بعد الإرسال يرد البوت «تم الربط» وتتحدث هذه البطاقة تلقائياً.</div></div><div class="btns"><button onclick="if(confirm('إلغاء البوت؟'))botAct('unlink')">إلغاء</button></div>`}
+ else{h=`<div class="row"><div><b>🟢 مربوط</b> <span dir="ltr" class="mut">@${tgEsc(b.username)}</span><div class="reasons">${b.error?'⚠️ '+tgEsc(b.error):'الأوامر والإشعارات تعمل'}</div></div><a href="https://t.me/${tgEsc(b.username)}" target="_blank" rel="noopener"><button>فتح</button></a></div>
+  <div class="row"><div><b>☀️ ملخص الصباح 8:00</b><div class="reasons">${b.brief!==false?'🟢 مفعّل':'⚪ متوقف'}</div></div><button onclick="botAct('brief',{on:${b.brief===false}})">${b.brief!==false?'إيقاف':'تشغيل'}</button></div>
+  <div class="btns"><button onclick="botAct('test')">🔔 رسالة تجريبية</button><button onclick="botAct('brief_now')">☀️ الملخص الآن</button><button onclick="if(confirm('فصل البوت؟'))botAct('unlink')">فصل</button></div>`+
+  info(`<b>الأوامر</b> (اكتبها للبوت):<br>• <b>الحالة</b> — الرصيد وربح اليوم<br>• <b>الصفقات</b> — المفتوحة الآن<br>• <b>إيقاف</b> / <b>تشغيل</b> — كل الصفقات الجديدة<br>• <b>إيقاف القناة</b> / <b>تشغيل القناة</b><br>• <b>أغلق BTC</b> أو <b>أغلق الكل</b> — يطلب «تأكيد»<br>• <b>المخاطرة 1</b> — 0.5 أو 1 أو 2<br>• <b>التقرير</b> — هل القناة نافعة؟<br>• <b>الملخص</b> — ملخص الصباح الآن<br>• <b>مساعدة</b><br><br>🔒 البوت يرد عليك أنت فقط، ولا يستطيع سحب أموال أو تغيير مفاتيح Binance.`,'📋 قائمة الأوامر')}
+ $('bot').innerHTML=h+busy+err}
 const info=(html,label='ⓘ ما معنى هذا؟')=>`<details class="info"><summary>${label}</summary><div>${html}</div></details>`;
 const EXIT={guard:'🛡️ حارس الأرباح',giveback:'📉 إرجاع الربح',breakeven:'💰 تعادل بعد ربح جزئي',exchange_target:'هدف المنصة',stop:'وقف الخسارة',trailing:'الوقف المتحرك',target:'الهدف',timeout:'انتهاء المدة',kill:'مفتاح الطوارئ',regime:'تغيّر حالة السوق',exchange_stop:'وقف المنصة'};
 let mChart,mSeries;
@@ -610,7 +634,7 @@ async function loadChart(){const s=$('sym').value;if(!s||!cs)return;try{const d=
 let LOADED_VER=null;
 function hardRefresh(){$('rfb').classList.add('spin');setTimeout(()=>location.reload(),250)}
 function render(s){S=s;for(const[f,a]of[[renderWhy,s],[renderStrip,s],[renderHealth,s.health],[renderSafe,s],[renderEvMini,s],[renderCal,(s.perf||{}).daily]])try{f(a)}catch(e){console.log(e)}if(s.strategy_names)Object.assign(STR,s.strategy_names);try{renderGate(s)}catch(e){console.log(e)}if(s.version){if(LOADED_VER===null)LOADED_VER=s.version;else if(s.version!==LOADED_VER)$('upd').style.display='block'}try{renderPerf(s)}catch(e){console.log(e)}
- for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
+ for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[s=>{if(!BOT_BUSY&&document.activeElement?.id!=='bott')renderBot()},s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
  try{renderGhosts(s)}catch(e){console.log(e)}$('ver').textContent=s.version||'—';
  $('mode').textContent=s.mode.toUpperCase();$('mode').className='pill '+(s.mode==='live'?'w':'on');
  $('run').textContent=s.frozen?'مُجمَّد':s.running?'يعمل':'متوقف';$('run').className='pill '+(s.frozen?'off':s.running?'on':'w');

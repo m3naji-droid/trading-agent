@@ -258,4 +258,41 @@ def summary(tracks):
             "false_list": [{"id": t["id"], "sym": t["sym"], "claim": t["claim"], "hits": t["hits"]} for t in false_c[:10]],
             "silent_losses": len(silent),
             "their": _their(entered),
+            "op": opinion_stats(tracks),
             "stop_announced": sum(1 for t in tracks if t.get("claim") == -1)}
+
+
+# ---------------------------------------------------------------- 🤖 رأي الوكيل في التوصيات
+OP_AR = {"agree": "🤖✅ يوافق", "neutral": "🤖➖ محايد", "against": "🤖❌ يخالف"}
+FILTER_MIN_N = 15
+
+
+def _grp(tracks, op):
+    rs = [t["r"] for t in tracks if t.get("op") == op and t.get("state") == "done" and t.get("r") is not None]
+    n = len(rs)
+    avg = sum(rs) / n if n else 0.0
+    var = sum((x - avg) ** 2 for x in rs) / (n - 1) if n > 1 else 0.0
+    return {"n": n, "avg": avg, "sum": sum(rs), "var": var}
+
+
+def opinion_stats(tracks):
+    out = {k: _grp(tracks, k) for k in ("agree", "neutral", "against")}
+    out["filter"] = filter_evidence(tracks, out)
+    return out
+
+
+def filter_evidence(tracks, st=None):
+    """هل ثبت أن التوصيات التي يخالفها الوكيل أسوأ؟ يرجع {"active", "text"}."""
+    st = st or {k: _grp(tracks, k) for k in ("agree", "neutral", "against")}
+    a = st["against"]
+    rest_rs = [t["r"] for t in tracks if t.get("op") in ("agree", "neutral") and t.get("state") == "done" and t.get("r") is not None]
+    if a["n"] < FILTER_MIN_N or len(rest_rs) < FILTER_MIN_N:
+        return {"active": False, "text": f"يجمع الدليل: {a['n']}/{FILTER_MIN_N} توصية خالفها الوكيل و{len(rest_rs)}/{FILTER_MIN_N} وافق عليها أو حياد انتهت"}
+    rn = len(rest_rs)
+    ravg = sum(rest_rs) / rn
+    rvar = sum((x - ravg) ** 2 for x in rest_rs) / (rn - 1)
+    se = (a["var"] / a["n"] + rvar / rn) ** 0.5
+    t = (ravg - a["avg"]) / se if se > 0 else 0.0
+    if a["avg"] < 0 and ravg - a["avg"] >= 0.3 and t >= 2.0:
+        return {"active": True, "t": t, "text": f"مفعّل ✅ — التوصيات التي يخالفها الوكيل متوسطها {a['avg']:+.2f}R مقابل {ravg:+.2f}R للباقي (دليل t={t:.1f}) — يتجاوزها تلقائياً"}
+    return {"active": False, "t": t, "text": f"غير مفعّل — لم يثبت أن مخالفة الوكيل تعني خسارة ({a['avg']:+.2f}R مقابل {ravg:+.2f}R، t={t:.1f})"}

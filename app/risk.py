@@ -9,6 +9,16 @@ from .config import settings
 from . import memory
 
 
+# 🧱 جدار المخاطرة: سقوف ثابتة في الكود (لا يتجاوزها أي إعداد قديم في .env)
+WALL_DAILY = 0.03          # خسارة يومية 3% => لا صفقات جديدة لبقية اليوم (والصفقات المفتوحة تبقى محمية)
+WALL_STREAK = 3            # 3 خسائر متتالية => توقف لبقية اليوم
+WALL_DD_MULT = 1.5         # تراجع أكبر من 1.5× أسوأ تراجع متوقع => توقف حتى تأذن أنت
+settings.max_open_positions = min(settings.max_open_positions, 3)
+settings.risk_max = min(settings.risk_max, 0.01)
+settings.risk_min = min(settings.risk_min, 0.0075)
+settings.risk_reduced = min(settings.risk_reduced, 0.005)
+
+
 class RiskManager:
     def __init__(self):
         st = memory.kv_get("risk", {})
@@ -21,6 +31,7 @@ class RiskManager:
         self.manual_freeze = st.get("manual_freeze", False)
         self.peak_equity = st.get("peak_equity", 0.0)
         self.daily_dd_now = 0.0
+        self.last_equity = st.get("last_equity", 0.0)
 
     def save(self):
         memory.kv_set("risk", self.__dict__)
@@ -85,12 +96,20 @@ class RiskManager:
                 self.frozen, self.frozen_reason = False, ""
                 memory.log_event("☀️ يوم جديد: رفع التجميد التلقائي واستئناف التداول")
         self.peak_equity = max(self.peak_equity, equity)
+        self.last_equity = equity
         dd = self.daily_dd(equity)
         self.daily_dd_now = dd
         self.save()
-        if not self.frozen and dd >= settings.max_daily_drawdown:
-            return f"التراجع اليومي {dd:.1%} تجاوز الحد {settings.max_daily_drawdown:.0%}"
+        if dd >= settings.max_daily_drawdown:
+            if not self.frozen or not self.frozen_reason.startswith("التراجع اليومي"):
+                return f"التراجع اليومي {dd:.1%} تجاوز الحد {settings.max_daily_drawdown:.0%}"
+        elif not self.frozen and dd >= WALL_DAILY:
+            self.freeze(f"🧱 خسارة اليوم {dd:.1%} بلغت حد الجدار {WALL_DAILY:.0%} — لا صفقات جديدة حتى الغد", manual=False)
+            return "WALL"
         return None
+
+    def total_dd(self, equity):
+        return 1 - equity / self.peak_equity if self.peak_equity else 0.0
 
     def daily_dd(self, equity):
         base = max(self.day_base or 0.0, self.day_start_equity or 0.0)
@@ -108,9 +127,15 @@ class RiskManager:
         self.save()
 
     def unfreeze(self):
+        if self.frozen_reason.startswith("🧱 التراجع الكلي") and self.last_equity:
+            self.peak_equity = self.last_equity  # أذنت بالاستئناف: نقطة القمة تبدأ من الآن
         self.frozen, self.frozen_reason, self.manual_freeze = False, "", False
         self.save()
 
     def on_close(self, r_mult):
         self.loss_streak = self.loss_streak + 1 if r_mult <= 0 else 0
         self.save()
+        if self.loss_streak >= WALL_STREAK and self.loss_streak % WALL_STREAK == 0 and not self.frozen:
+            self.freeze(f"🧱 {self.loss_streak} خسائر متتالية — استراحة لبقية اليوم (يستأنف تلقائياً غداً)", manual=False)
+            return "WALL"
+        return None

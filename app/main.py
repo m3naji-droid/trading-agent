@@ -255,6 +255,43 @@ async def maint(req: Request):
     raise HTTPException(400, "أمر غير معروف")
 
 
+@app.post("/api/bot")
+async def bot_ctl(req: Request):
+    """🤖 ربط بوت تيليجرام الخاص بك."""
+    auth(req)
+    from .tgbot import BOT
+    b = await req.json()
+    a = b.get("action")
+    try:
+        if a == "token":
+            tok = str(b.get("token", "")).strip()
+            if ":" not in tok or len(tok) < 30:
+                raise HTTPException(400, "التوكن غير صحيح — انسخه كاملاً من رسالة BotFather (يحتوي على نقطتين :)")
+            user = await BOT.set_token(tok)
+            memory.log_event(f"🤖 أُضيف بوت تيليجرام @{user} — بانتظار رمز الربط")
+            return {"ok": True, "username": user}
+        if a == "test":
+            await BOT.send("🔔 رسالة تجريبية من الوكيل — الإشعارات تعمل ✅")
+            return {"ok": True}
+        if a == "brief":
+            BOT.cfg["brief"] = bool(b.get("on"))
+            from .tgbot import _save
+            _save(BOT.cfg)
+            return {"ok": True}
+        if a == "brief_now":
+            await BOT.send(agent.bot_brief())
+            return {"ok": True}
+        if a == "unlink":
+            BOT.unlink()
+            memory.log_event("🤖 فُصل بوت تيليجرام")
+            return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, str(e)[:200])
+    raise HTTPException(400, "أمر غير معروف")
+
+
 @app.get("/api/tg/report")
 async def tg_report(req: Request):
     auth(req)
