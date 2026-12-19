@@ -57,7 +57,10 @@ def parse(text, bases):
     low = t.lower()
     sym = find_symbol(t, bases)
     out = {"symbol": sym, "side": None, "entries": [], "targets": [], "stop": None, "leverage": None,
-           "market": None, "close": bool(re.search(CLOSE_W, low)), "breakeven": bool(re.search(BE_W, low))}
+           "market": None, "close": False, "breakeven": bool(re.search(BE_W, low)), "stop_tf": None}
+    # «ستوب/ اغلاق اربع ساعات اسفل X» = وقف بإغلاق شمعة، وليس أمر إغلاق صفقة
+    no_stop_lines = "\n".join(x for x in low.splitlines() if not re.search(STOP_W, x))
+    out["close"] = bool(re.search(CLOSE_W, no_stop_lines))
     # الاتجاه: الكلمات الصريحة (لونج/شورت) أولاً، ثم شراء/بيع — وأول ما يظهر في الرسالة يحسم
     strong = [(m.start(), "long") for m in re.finditer(r"\blong\b|لونج|لونق", low)] + \
              [(m.start(), "short") for m in re.finditer(r"\bshort\b|شورت", low)]
@@ -67,7 +70,10 @@ def parse(text, bases):
         if cand:
             out["side"] = min(cand)[1]
             break
-    if re.search(r"futures|فيوتشر|عقود", low):
+    fut_w, spot_w = re.search(r"futures|فيوتشر|فيوتشرز|عقود", low), re.search(r"\bspot\b|سبوت|فوري", low)
+    if fut_w and spot_w:
+        out["market"] = None  # الاثنين: الوكيل يختار
+    elif fut_w:
         out["market"] = "futures"
     elif re.search(r"\bspot\b|سبوت|فوري", low):
         out["market"] = "spot"
@@ -109,7 +115,11 @@ def parse(text, bases):
         elif section == "target":
             out["targets"] += ns
         elif section == "stop" and out["stop"] is None:
-            out["stop"] = ns[0]
+            tf = _close_tf(l)
+            if tf:
+                out["stop_tf"] = tf
+                ns = _nums(re.sub(r"\d+\s*(?:ساع|h\b)|\bh\d+|\b[14]d\b", " ", clean)) or ns
+            out["stop"] = ns[-1] if tf else ns[0]
     m = re.search(r"(\d+)\s*x\b", low)
     if out["leverage"] is None and m and 1 <= int(m.group(1)) <= 125:
         out["leverage"] = int(m.group(1))
@@ -130,6 +140,26 @@ def parse(text, bases):
     return out
 
 
+def _close_tf(l):
+    """وقف بإغلاق شمعة؟ يرجع الإطار (1h/4h/12h/1d/1w) أو None."""
+    if not re.search(r"اغلاق|إغلاق|اقفال|إقفال|إغلاق|\bclos(e|ing)\b|\bcandle\b|شمع", l):
+        return None
+    if re.search(r"(4|اربع|أربع|اربعة|أربعة)\s*ساع|\b4\s*h|\bh4\b|4\s*hours?|فريم\s*4", l):
+        return "4h"
+    if re.search(r"12\s*ساع|\b12\s*h", l):
+        return "12h"
+    if re.search(r"يومي|اليوم|\bdaily\b|\b1\s*d\b|\bd1?\b", l):
+        return "1d"
+    if re.search(r"اسبوع|أسبوع|\bweekly\b|\b1\s*w\b", l):
+        return "1w"
+    if re.search(r"ساع[ةه]|\b1\s*h\b|\bh1\b|hour", l):
+        return "1h"
+    return "4h"
+
+
+TF_AR = {"1h": "ساعة", "4h": "4 ساعات", "12h": "12 ساعة", "1d": "يومي", "1w": "أسبوعي"}
+
+
 def is_signal(p):
     return bool(p and p["symbol"] and p["side"] and (p["stop"] or p["targets"] or p["entries"]))
 
@@ -141,8 +171,10 @@ def describe(p):
     if p["entries"]:
         s += f" · دخول {'–'.join(f'{x:g}' for x in p['entries'][:2])}"
     if p["targets"]:
-        s += f" · أهداف {' / '.join(f'{x:g}' for x in p['targets'][:4])}"
+        s += f" · أهداف {' / '.join(f'{x:g}' for x in p['targets'][:4])}" + (f" (+{len(p['targets']) - 4})" if len(p["targets"]) > 4 else "")
     s += f" · وقف {p['stop']:g}" if p["stop"] else " · بلا وقف"
+    if p.get("stop_tf"):
+        s += f" (بإغلاق شمعة {TF_AR.get(p['stop_tf'], p['stop_tf'])})"
     if p["leverage"]:
         s += f" · {p['leverage']}x"
     return s

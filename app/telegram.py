@@ -12,7 +12,7 @@ import os
 import time
 
 from .config import settings
-from . import tgparse
+from . import memory
 
 log = logging.getLogger("telegram")
 PATH = os.path.join(settings.data_dir, "telegram.json")
@@ -42,7 +42,7 @@ class TelegramSignals:
         self.client = None
         self.login = None          # {"client", "phone", "hash"} أثناء تسجيل الدخول
         self.me = None
-        self.msgs = []             # آخر الرسائل وكيف فُهمت
+        self.msgs = memory.kv_get("tg_msgs", []) or []  # آخر الرسائل وكيف فُهمت
         self.error = None
         self.on_message = None     # callback(msg_dict) يضعه الوكيل
         self._handler_chat = None
@@ -51,6 +51,12 @@ class TelegramSignals:
     def set(self, **kw):
         self.cfg.update(kw)
         _save(self.cfg)
+
+    def persist(self):
+        try:
+            memory.kv_set("tg_msgs", self.msgs[:40])
+        except Exception:
+            pass
 
     @property
     def authorized(self):
@@ -114,6 +120,7 @@ class TelegramSignals:
         self.cfg = dict(DEFAULTS)
         _save(self.cfg)
         self.me, self.msgs = None, []
+        self.persist()
 
     async def _disconnect(self):
         try:
@@ -189,6 +196,7 @@ class TelegramSignals:
             items.append(self._wrap(m, live=False))
         known = {x["id"] for x in self.msgs}
         self.msgs = sorted([x for x in items if x["id"] not in known] + self.msgs, key=lambda x: -x["ts"])[:40]
+        self.persist()
 
     def _wrap(self, m, live, edited=False):
         text = m.message or ""

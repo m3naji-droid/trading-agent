@@ -255,6 +255,12 @@ async def maint(req: Request):
     raise HTTPException(400, "أمر غير معروف")
 
 
+@app.get("/api/tg/report")
+async def tg_report(req: Request):
+    auth(req)
+    return agent.tg_report()
+
+
 @app.post("/api/tg")
 async def tg_ctl(req: Request):
     """📨 ربط حساب تيليجرام واختيار قناة التوصيات وإعداداتها."""
@@ -283,6 +289,7 @@ async def tg_ctl(req: Request):
         if a == "channels":
             return {"ok": True, "channels": await tg.channels()}
         if a == "select":
+            tg.set(since=time.time())
             await tg.select(b["id"], str(b.get("title", ""))[:120])
             memory.log_event(f"📨 قناة التوصيات: {b.get('title')}")
             return {"ok": True}
@@ -292,8 +299,12 @@ async def tg_ctl(req: Request):
                 upd["enabled"] = bool(b["enabled"])
                 if upd["enabled"]:
                     upd["paused"] = None
+                    if not tg.cfg.get("enabled"):
+                        upd["since"] = time.time()  # يبدأ من لحظة التشغيل: ما قبلها منتهٍ
             if "risk" in b:
                 upd["risk"] = min(0.02, max(0.0025, float(b["risk"])))
+            if "sub_cost" in b:
+                upd["sub_cost"] = max(0.0, min(10000.0, float(b["sub_cost"] or 0)))
             if "max_lev" in b:
                 upd["max_lev"] = int(min(5, max(1, int(b["max_lev"]))))
             tg.set(**upd)

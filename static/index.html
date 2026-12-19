@@ -214,6 +214,17 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
   <div class="card" id="sec-log" data-k="evs"><h2>سجل الأحداث الكامل</h2><div id="evs"></div></div>
 </section>
 
+<!-- ======================= 📨 صفقات تلقرام ======================= -->
+<section class="tab" id="t-tgt">
+  <div class="card" id="sec-tgv" data-k="tgv"><h2>📨 هل القناة نافعة؟</h2><div id="tgv"><div class="sk"></div><div class="sk s2"></div></div></div>
+  <div class="card" data-k="tgk"><h2>📊 الأرقام</h2><div class="grid" id="tgk"></div><div id="tgsub" style="margin-top:10px"></div></div>
+  <div class="card" data-k="tgo"><h2>⏳ صفقات مفتوحة الآن</h2><div id="tgo"></div></div>
+  <div class="card" data-k="tgl"><h2>📋 الصفقات المغلقة</h2>
+    <div class="filters"><select id="tg-f" onchange="renderTGT()"><option value="">كل النتائج</option><option value="w">✅ رابحة</option><option value="l">🔻 خاسرة</option></select></div>
+    <div id="tgl"></div></div>
+  <div class="card" data-k="tgs"><h2>📥 كل التوصيات وماذا حدث لها</h2><div id="tgs"></div></div>
+</section>
+
 <!-- ======================= 🌍 السوق ======================= -->
 <section class="tab" id="t-mkt">
   <div class="jump" id="j-mkt"></div>
@@ -281,6 +292,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
 <nav>
   <a href="#" data-t="home" class="act"><span>🏠</span>الرئيسية</a>
   <a href="#" data-t="trades"><span>📊</span>الصفقات</a>
+  <a href="#" data-t="tgt"><span>📨</span>تلقرام</a>
   <a href="#" data-t="mkt"><span>🌍</span>السوق</a>
   <a href="#" data-t="brain"><span>🧠</span>العقل</a>
   <a href="#" data-t="set"><span>⚙️</span>الإعدادات</a>
@@ -367,6 +379,7 @@ let TAB='home';
 function go(t,sec){TAB=t;document.querySelectorAll('nav a,.tab').forEach(x=>x.classList.remove('act'));document.querySelector(`nav a[data-t="${t}"]`).classList.add('act');$('t-'+t).classList.add('act');
  if(sec){const el=$(sec);if(el){el.classList.remove('closed');setTimeout(()=>el.scrollIntoView({behavior:'smooth',block:'start'}),60)}}else scrollTo(0,0);
  if(t==='mkt'){initChart();loadChart();radarOn()}else radarOff();
+ if(t==='tgt')loadTGT();
  if(t==='trades'){loadTrades();setTimeout(()=>gChart&&gChart.applyOptions({width:$('gch').clientWidth}),50)}
  if(t==='set')loadChangelog();
  if(t==='home')eqChart&&eqChart.applyOptions({width:$('eq').clientWidth})}
@@ -426,6 +439,36 @@ function renderTG(){if(!S||!$('tg'))return;const t=S.tg||{};let h='';
   h+=`<div class="ev"><div style="display:flex;justify-content:space-between;align-items:center"><b>📥 آخر الرسائل</b><button onclick="tgAct('refresh')">🔄</button></div>${ms.length?ms.map(m=>`<details style="margin-top:6px"><summary>${ic[m.status]||'💬'} ${m.parsed?tgEsc(m.parsed):'<span class="mut">'+tgEsc((m.text||'').slice(0,60))+'</span>'} <span class="mut">· ${ago(m.ts)}</span></summary><div class="reasons">${m.note?'<b>'+tgEsc(m.note)+'</b><br>':''}<span style="white-space:pre-wrap">${tgEsc(m.text)}</span></div></details>`).join(''):'<div class="reasons">لا رسائل بعد — ستظهر هنا فور نشرها</div>'}</div>`;
   h+=info(`<b>كيف يعمل؟</b><br>• يقرأ القناة لحظياً ويفهم التوصية (العملة، الاتجاه، الدخول، الأهداف، الوقف، الرافعة) بالعربي والإنجليزي.<br>• ينفّذ فقط التوصيات الجديدة (أقل من 3 دقائق) — القديمة لا تُنفّذ.<br>• <b>حماية ثابتة لا تُلغى:</b> لا تنفيذ بلا وقف · رافعة 5x كحد أقصى · لا عملات ميم على العقود (Spot فقط) · يتجاوز التوصية إذا ابتعد السعر عن الدخول أكثر من 1.5% · يوقف القناة تلقائياً إذا كان متوسطها ≤ −0.3R بعد 10 صفقات.<br>• الهدف: الهدف الثاني إن وُجد (ويأخذ جزءاً من الربح عند الأول وينقل الوقف للدخول)، وإلا الهدف الأول.<br>• رسائل المتابعة مثل «أغلق» أو «انقل الوقف للدخول» تُطبّق على صفقتها.<br>• الوكيل لا يرسل أي رسالة ولا يغيّر شيئاً في حسابك.`)}
  $('tg').innerHTML=h+busy+err}
+let TGR=null;
+async function loadTGT(){try{TGR=await api('/api/tg/report');renderTGT()}catch(e){if(e)$('tgv').innerHTML='<div class="reasons dn">تعذّر التحميل</div>'}}
+async function tgSub(){const v=parseFloat(($('tg-sub').value||'0').replace(/[^\d.]/g,''))||0;try{await api('/api/tg',{method:'POST',body:JSON.stringify({action:'settings',sub_cost:v})});$('tg-sub').blur();loadTGT()}catch(e){if(e)alert(e.message)}}
+function renderTGT(){const R=TGR;if(!R)return;const st=R.stats,sg=x=>(x>=0?'+':'')+f2(x);
+ const col={good:'up',ok:'up',meh:'warn',bad:'dn',wait:'mut'}[st.verdict],ic={good:'🟢',ok:'🟡',meh:'🟠',bad:'🔴',wait:'⏳'}[st.verdict];
+ if(!R.channel&&!st.n){$('tgv').innerHTML='<div class="reasons">لم تُربط قناة بعد — اربطها من ⚙️ الإعدادات ← 📨 توصيات تيليجرام.</div>';}
+ else $('tgv').innerHTML=`<div class="reasons">${R.channel?'📢 '+tgEsc(R.channel)+' · ':''}منذ ${new Date(st.since*1000).toLocaleDateString('ar')}</div>
+  <div class="ev" style="margin-top:6px"><b class="${col}" style="font-size:16px">${ic} ${tgEsc(st.verdict_text)}</b>
+  ${st.n?`<div class="reasons" style="margin-top:6px">صافي الربح <b class="num ${st.pnl>=0?'up':'dn'}">${sg(st.pnl)}$</b> من <span class="num">${st.n}</span> صفقة · ${st.sub_cost?`بعد خصم الاشتراك <b class="num ${st.net_after_sub>=0?'up':'dn'}">${sg(st.net_after_sub)}$</b>`:'أضف سعر الاشتراك بالأسفل لمعرفة الصافي الحقيقي'}</div>`:''}</div>`;
+ const k=(l,v,c='')=>`<div class="kpi"><small>${l}</small><b class="num ${c}">${v}</b></div>`;
+ $('tgk').innerHTML=k('الصفقات',st.n)+k('رابحة / خاسرة',`${st.wins} / ${st.losses}`)+k('نسبة الربح',st.n?f2(st.wins/st.n*100,0)+'%':'—')+
+  k('صافي الربح',sg(st.pnl)+'$',st.pnl>=0?'up':'dn')+k('إجمالي الأرباح','+'+f2(st.gross_win)+'$','up')+k('إجمالي الخسائر','-'+f2(st.gross_loss)+'$','dn')+
+  k('متوسط الصفقة',sg(st.avg_pnl)+'$',st.avg_pnl>=0?'up':'dn')+k('متوسط بالمخاطرة',sg(st.avg_r)+'R',st.avg_r>=0?'up':'dn')+
+  k('متوسط الرابحة','+'+f2(st.avg_win)+'$','up')+k('متوسط الخاسرة','-'+f2(st.avg_loss)+'$','dn')+
+  k('أفضل صفقة',sg(st.best)+'$','up')+k('أسوأ صفقة',sg(st.worst)+'$','dn')+
+  k('معامل الربح',st.pf==null?(st.n?'∞':'—'):f2(st.pf))+k('قوة الدليل (t)',f2(st.t),st.t>=2?'up':'');
+ $('tgsub').innerHTML=`<div class="row"><div><b>💳 سعر الاشتراك الشهري ($)</b><div class="reasons">${st.sub_cost?`المدفوع تقريباً منذ البداية: <span class="num">${f2(st.sub_total)}</span>$ (${f2(st.months,1)} شهر)`:'اختياري — لحساب هل الأرباح تغطي الاشتراك'}</div></div>
+  <div style="display:flex;gap:6px"><input id="tg-sub" inputmode="decimal" dir="ltr" style="width:80px" value="${st.sub_cost||''}" placeholder="0"><button onclick="tgSub()">حفظ</button></div></div>`;
+ $('tgo').innerHTML=R.open.length?R.open.map(o=>`<details class="ev"><summary><b>${o.side==='long'?'🟢':'🔴'} ${o.symbol.split('/')[0]}</b> <span class="mut">${o.market==='futures'?'عقود x'+o.leverage:'سبوت'}</span> · <b class="num ${o.upnl>=0?'up':'dn'}">${sg(o.upnl)}$</b> <span class="num mut">(${sg(o.r)}R)</span> · <span class="mut">${ago(o.opened)}</span></summary>
+  <div class="reasons">دخول <span class="num">${fp(o.entry)}</span> · الآن <span class="num">${fp(o.price)}</span> · هدف <span class="num">${fp(o.target)}</span><br>${o.soft&&!o.partial?`وقف القناة: إغلاق شمعة ${({'1h':'ساعة','4h':'4 ساعات','12h':'12 ساعة','1d':'يومي','1w':'أسبوعي'})[o.tf]||o.tf} عند <span class="num">${fp(o.soft)}</span> · وقف طوارئ على المنصة <span class="num">${fp(o.stop)}</span>`:`الوقف <span class="num">${fp(o.stop)}</span>${o.partial?' (على الدخول بعد جني ربح جزئي ✅)':''}`}
+  ${o.text?`<br><br><span style="white-space:pre-wrap">${tgEsc(o.text)}</span>`:''}</div></details>`).join(''):'<div class="reasons">لا توجد صفقات مفتوحة من القناة</div>';
+ const f=$('tg-f').value,tr=R.trades.filter(t=>!f||(f==='w'?t.pnl>0:t.pnl<=0));
+ $('tgl').innerHTML=tr.length?tr.map(t=>`<details class="ev"><summary>${t.pnl>0?'✅':'🔻'} <b>${t.symbol.split('/')[0]}</b> ${t.side==='long'?'شراء':'بيع'} · <b class="num ${t.pnl>0?'up':'dn'}">${sg(t.pnl)}$</b> <span class="num mut">(${sg(t.r_mult)}R)</span> · <span class="mut">${new Date(t.closed*1000).toLocaleDateString('ar',{day:'numeric',month:'short'})}</span></summary>
+  <div class="reasons">دخول <span class="num">${fp(t.entry)}</span> ← خروج <span class="num">${fp(t.exit)}</span> · ${tgEsc(t.exit_ar)} · ${t.market==='futures'?'عقود x'+t.leverage:'سبوت'} · المدة ${dur(t.closed-t.opened)}
+  ${t.parsed?'<br>📨 '+tgEsc(t.parsed):''}${t.text?`<br><br><span style="white-space:pre-wrap">${tgEsc(t.text)}</span>`:''}</div></details>`).join(''):'<div class="reasons">لا صفقات مغلقة بعد</div>';
+ const ic2={done:'✅',skip:'⏭️',error:'⚠️'};
+ $('tgs').innerHTML=`<div class="reasons">وصلت <b class="num">${st.signals}</b> توصية · نُفّذت <b class="num up">${st.executed}</b> · تُجووزت <b class="num">${st.skipped}</b></div>`+
+  (st.skip_reasons.length?`<div class="reasons mut" style="margin-top:4px">أسباب التجاوز: ${st.skip_reasons.map(([r,n])=>`${tgEsc(r)} (${n})`).join(' · ')}</div>`:'')+
+  (R.log.length?R.log.map(m=>`<details style="margin-top:6px"><summary>${ic2[m.status]||'💬'} ${tgEsc(m.parsed)} <span class="mut">· ${ago(m.ts)}</span></summary><div class="reasons"><b>${tgEsc(m.note)}</b><br><span style="white-space:pre-wrap">${tgEsc(m.text)}</span></div></details>`).join(''):'<div class="reasons">لا توصيات بعد — تبدأ من لحظة التشغيل</div>');
+}
 const info=(html,label='ⓘ ما معنى هذا؟')=>`<details class="info"><summary>${label}</summary><div>${html}</div></details>`;
 const EXIT={guard:'🛡️ حارس الأرباح',giveback:'📉 إرجاع الربح',breakeven:'💰 تعادل بعد ربح جزئي',exchange_target:'هدف المنصة',stop:'وقف الخسارة',trailing:'الوقف المتحرك',target:'الهدف',timeout:'انتهاء المدة',kill:'مفتاح الطوارئ',regime:'تغيّر حالة السوق',exchange_stop:'وقف المنصة'};
 let mChart,mSeries;
@@ -568,6 +611,7 @@ function render(s){S=s;for(const[f,a]of[[renderWhy,s],[renderStrip,s],[renderHea
  $('les').innerHTML=s.lessons.length?s.lessons.map(l=>`<div class="ev learn">${l.symbol} · ${STR[l.strategy]} · ${REG[l.regime]} · <span class="num">${f2(l.r_mult)}R</span><div class="reasons">${(l.reasons||[]).slice(0,3).join(' • ')}</div></div>`).join(''):'<p class="mut">لا خسائر مسجلة بعد</p>';
  // log
  if(TAB==='trades')loadTrades();else if(!ALLTR)renderTrades();
+ if(TAB==='tgt'&&document.activeElement?.id!=='tg-sub')loadTGT();
  $('evs').innerHTML=s.events.map(e=>`<div class="ev ${e.level}"><time class="num">${new Date(e.ts*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}</time>${e.msg}</div>`).join('');
 }
 const GENE={pg:'حارس الأرباح من',pg_sig:'علامات الانعكاس',tp1:'ربح جزئي عند',gb:'أقصى إرجاع للربح',stop:'مسافة الوقف',rr:'بُعد الهدف',trail:'الوقف المتحرك',be:'بدء التتبع',vz:'أقل حجم',adx:'أقل قوة اتجاه',rsi:'أقصى تمدد RSI',minrr:'أقل عائد/مخاطرة'};
