@@ -16,7 +16,8 @@ from . import memory
 
 log = logging.getLogger("telegram")
 PATH = os.path.join(settings.data_dir, "telegram.json")
-DEFAULTS = {"enabled": False, "risk": 0.01, "max_lev": 5, "channel": None, "paused": None}
+DEFAULTS = {"enabled": False, "risk": 0.01, "max_lev": 5, "channel": None, "paused": None,
+            "max_day": 5, "max_open": 3, "max_share": 0.6, "limit_entry": True, "sub_cost": 0}
 
 
 def _load():
@@ -66,7 +67,8 @@ class TelegramSignals:
         c = self.cfg
         return {"available": _telethon_ok(), "authorized": self.authorized, "connected": bool(self.client and self.client.is_connected()),
                 "me": self.me, "channel": c.get("channel"), "enabled": c.get("enabled"), "risk": c.get("risk"),
-                "max_lev": c.get("max_lev"), "paused": c.get("paused"), "error": self.error,
+                "max_lev": c.get("max_lev"), "max_day": c.get("max_day"), "max_open": c.get("max_open"),
+                "max_share": c.get("max_share"), "limit_entry": c.get("limit_entry", True), "paused": c.get("paused"), "error": self.error,
                 "login_step": self.login.get("step") if self.login else None, "msgs": self.msgs[:15]}
 
     # ------------------------------------------------------------- تسجيل الدخول (من صفحة الإعدادات)

@@ -35,7 +35,7 @@ from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
 from .exitaudit import ExitAudit, RULES as EXIT_RULES
 from .telegram import TelegramSignals
-from . import tgparse
+from . import tgparse, tgtrack
 from .darwin import DEFAULT as GENOME_DEFAULT
 from .config import fee_for
 from .macro import Rotation
@@ -199,6 +199,7 @@ class Agent:
         asyncio.create_task(self.smart_loop())
         asyncio.create_task(self.precision_loop())
         asyncio.create_task(self.tg_loop())
+        asyncio.create_task(self.tg_pending_loop())
         asyncio.create_task(self.loop())
 
     async def loop(self):
@@ -929,6 +930,8 @@ class Agent:
         pos["best"] = max(pos["best"], p) if long else min(pos["best"], p)
         gain = (pos["best"] - pos["entry"]) if long else (pos["entry"] - pos["best"])
         g = {**{"trail": 1.5, "be": 1.0, "pg": 2.0, "pg_sig": 2.0, "tp1": 2.0, "gb": 1.0}, **(pos.get("genome") or {})}
+        if pos.get("strategy") == "telegram" and (pos.get("meta") or {}).get("tg_ladder"):
+            await self._tg_ladder(pos, p)  # 🎯 جزء عند كل هدف من أهداف القناة
         # 💰 جني ربح جزئي (لحظي)
         if exits.tp1_on(g) and not pos.get("partial") and risk and ((p - pos["entry"]) if long else (pos["entry"] - p)) >= g["tp1"] * risk:
             if await self._partial(pos, p, g["tp1"]):
@@ -1197,8 +1200,25 @@ class Agent:
                           "entry": pz["entry"], "price": px, "stop": pz["stop"], "target": pz["target"], "upnl": up,
                           "r": up / pz["risk_usd"] if pz.get("risk_usd") else 0, "opened": pz["opened"],
                           "partial": bool(pz.get("partial")), "soft": m.get("tg_soft"), "tf": m.get("tg_tf"),
-                          "parsed": m.get("tg_parsed"), "text": m.get("tg_text")})
-        return {"stats": st, "trades": rows[:200], "open": open_, "log": lg[:60],
+                          "parsed": m.get("tg_parsed"), "text": m.get("tg_text"), "hits": m.get("tg_hits", 0),
+                          "ladder_n": m.get("tg_ladder_n", 1) if m.get("tg_ladder") else 0,
+                          "ladder": (m.get("tg_ladder") or []) + [pz["target"]]})
+        tracks = memory.kv_get("tg_tracks", []) or []
+        paper = tgtrack.summary(tracks)
+        tl = []
+        for t in tracks[:60]:
+            px = self.prices.get(f"{t['sym']}/USDT")
+            tl.append({k_: t.get(k_) for k_ in ("id", "ts", "sym", "side", "state", "result", "hits", "touched", "claim", "parsed", "entry")}
+                      | {"n_t": len(t.get("targets") or []), "r": tgtrack.live_r(t, px) if px and t.get("entry") else t.get("r"),
+                         "res_ar": tgtrack.RES_AR.get(t.get("result"), "")})
+        pend = [{k_: w[k_] for k_ in ("sym", "side", "pref", "t1", "stop", "created", "exp")} | {"price": self.prices.get(w["sym"])}
+                for w in memory.kv_get("tg_pending", []) or []]
+        _, n_today = self._tg_today()
+        cfg = self.tg.cfg
+        limits = {"max_day": int(cfg.get("max_day") or 5), "max_open": int(cfg.get("max_open") or 3),
+                  "max_share": float(cfg.get("max_share") or 0.6), "today": n_today, "limit_entry": bool(cfg.get("limit_entry", True))}
+        return {"stats": st, "trades": rows[:200], "open": open_, "log": lg[:60], "paper": paper, "tracks": tl,
+                "pending": pend, "limits": limits,
                 "channel": (self.tg.cfg.get("channel") or {}).get("title")}
 
     def tg_summary(self):
@@ -1216,6 +1236,7 @@ class Agent:
             try:
                 await self.tg.keepalive()
                 await self.tg_close_stops()
+                await self.tg_track_step()
                 tr = self.tg_trades()
                 if len(tr) >= 10 and not self.tg.cfg.get("paused"):
                     avg = sum(r for r, _ in tr[-20:]) / len(tr[-20:])
@@ -1276,15 +1297,207 @@ class Agent:
         try:
             await self._tg_handle(msg)
         finally:
-            if msg.get("parsed") and msg.get("status") in ("done", "skip", "error"):  # سجل دائم لكل توصية وماذا حدث لها
+            if msg.get("parsed") and msg.get("status") in ("done", "skip", "error", "wait"):  # سجل دائم لكل توصية وماذا حدث لها
                 lg = memory.kv_get("tg_log", []) or []
                 lg = [x for x in lg if x.get("id") != msg["id"]]
                 lg.insert(0, {k: msg.get(k) for k in ("id", "ts", "parsed", "status", "note", "text")})
                 memory.kv_set("tg_log", lg[:300])
             self.tg.persist()
 
+    # ---------------------------------------------------------------- أدوات مساعدة
+    async def _tg_price(self, sym):
+        price = self.prices.get(sym)
+        if price:
+            return price
+        try:
+            return float((await self.spot.fetch_ticker(sym))["last"])
+        except Exception:
+            return None
+
+    @staticmethod
+    def _tg_scale(p, price):
+        """مقياس السعر: بعض القنوات تكتب سعر عقد 1000PEPE وBinance Spot يعرض PEPE (فرق ×1000). يرجع (k, خطأ)."""
+        import math
+        ref = (sum(p["entries"][:2]) / len(p["entries"][:2])) if p["entries"] else float(p["stop"] or p["targets"][0])
+        k = min((1.0, 1e3, 1e-3, 1e6, 1e-6), key=lambda k: abs(math.log(ref / (price * k))))
+        if abs(math.log(ref / (price * k))) > math.log(1.35):
+            return None, f"سعر التوصية ({ref:g}) لا يطابق سعر السوق ({price:g})"
+        return k, None
+
+    def _tg_mark(self, mid, status, note):
+        """يحدّث حالة رسالة (بعد تنفيذ أمر انتظار مثلاً) في قائمة الرسائل والسجل الدائم."""
+        for m in self.tg.msgs:
+            if m["id"] == mid:
+                m.update(status=status, note=note)
+        lg = memory.kv_get("tg_log", []) or []
+        for x in lg:
+            if x.get("id") == mid:
+                x.update(status=status, note=note)
+        memory.kv_set("tg_log", lg)
+        self.tg.persist()
+
+    def _tg_today(self):
+        day = datetime.now(performance.LOCAL_TZ).strftime("%Y-%m-%d")
+        st = memory.kv_get("tg_day", {}) or {}
+        return day, (st.get("n", 0) if st.get("d") == day else 0)
+
+    def _tg_count_exec(self):
+        day, n = self._tg_today()
+        memory.kv_set("tg_day", {"d": day, "n": n + 1})
+
+    # ---------------------------------------------------------------- 🧪 التتبع الافتراضي + 🕵️ الادعاءات
+    async def _tg_track_add(self, msg, p):
+        tracks = memory.kv_get("tg_tracks", []) or []
+        old = next((t for t in tracks if t["id"] == msg["id"]), None)
+        if old and old.get("entry") is not None:
+            return  # بدأ تتبعها: التعديل لا يغيّرها
+        sym = f"{p['symbol']}/USDT"
+        price = await self._tg_price(sym)
+        k, err = self._tg_scale(p, price) if price else (None, "غير متاحة")
+        if k is None:
+            tr = {"id": msg["id"], "ts": msg["ts"], "sym": p["symbol"], "side": p["side"], "entries": p["entries"],
+                  "targets": p["targets"], "stop": p["stop"], "tf": p.get("stop_tf"), "state": "done",
+                  "result": "unmatched", "entry": None, "hits": 0, "touched": 0, "r": None, "claim": None, "last": 0}
+        else:
+            tr = tgtrack.new_track(msg["id"], msg["ts"], p, price, k)
+        tr["parsed"] = tgparse.describe(p)
+        tracks = [t for t in tracks if t["id"] != msg["id"]]
+        tracks.insert(0, tr)
+        memory.kv_set("tg_tracks", tracks[:300])
+
+    async def tg_track_step(self):
+        tracks = memory.kv_get("tg_tracks", []) or []
+        now_ms, n, changed = time.time() * 1000, 0, False
+        for tr in tracks:
+            if tr["state"] == "done" or now_ms - tr["last"] < (tgtrack.BAR + 20) * 1000 or n >= 20:
+                continue
+            n += 1
+            try:
+                rows = await self.spot.fetch_ohlcv(f"{tr['sym']}/USDT", "5m", since=int(tr["last"]), limit=500)
+            except Exception as e:
+                log.warning(f"tg track {tr['sym']}: {e}")
+                continue
+            rows = [r for r in rows if r[0] + tgtrack.BAR * 1000 <= now_ms]
+            if rows:
+                before = tr["state"], tr.get("result")
+                tgtrack.step(tr, rows)
+                changed = True
+                if tr["state"] == "done" and before[0] != "done" and tr.get("r") is not None:
+                    memory.log_event(f"🧪 التتبع الافتراضي: توصية {tr['sym']} انتهت — {tgtrack.RES_AR.get(tr['result'], tr['result'])} "
+                                     f"({tr['hits']}/{len(tr['targets'])} أهداف، {tr['r']:+.2f}R)")
+        if changed:
+            memory.kv_set("tg_tracks", tracks)
+
+    def _tg_claim(self, msg, p, claim):
+        tracks = memory.kv_get("tg_tracks", []) or []
+        tr = None
+        if msg.get("reply_to"):
+            tr = next((t for t in tracks if t["id"] == msg["reply_to"]), None)
+        if not tr and p.get("symbol"):
+            tr = next((t for t in tracks if t["sym"] == p["symbol"]), None)
+        if not tr:
+            return "ادعاء من القناة لكن لم أجد توصيتها"
+        if claim == -1:
+            tr["claim"] = tr["claim"] if tr.get("claim") not in (None, -1) else -1
+            note = f"القناة أعلنت ضرب الوقف في {tr['sym']}"
+        else:
+            tr["claim"] = max(claim, tr["claim"] if tr.get("claim") not in (None, -1) else 0)
+            note = f"🕵️ القناة تقول: {tr['sym']} {'حققت كل الأهداف' if claim == 99 else f'حققت الهدف {claim}'} — سأقارنه بالسوق"
+        tr["claim_ts"] = msg["ts"]
+        memory.kv_set("tg_tracks", tracks)
+        return note
+
+    # ---------------------------------------------------------------- ⏳ أوامر الانتظار (الشراء من أسفل المنطقة)
+    TG_WAIT_H = 12
+
+    async def tg_pending_loop(self):
+        await asyncio.sleep(30)
+        while True:
+            try:
+                await self.tg_pending_step()
+            except Exception as e:
+                log.warning(f"tg pending: {e}")
+            await asyncio.sleep(15)
+
+    async def tg_pending_step(self):
+        pend = memory.kv_get("tg_pending", []) or []
+        if not pend:
+            return
+        keep = []
+        for w in pend:
+            sym, d = w["sym"], (1 if w["side"] == "long" else -1)
+            try:
+                price = float((await self.spot.fetch_ticker(sym))["last"])  # سعر لحظي
+            except Exception:
+                price = self.prices.get(sym)
+            if not price:
+                keep.append(w)
+                continue
+            why = None
+            if time.time() > w["exp"]:
+                why = f"انتهت مدة الانتظار ({self.TG_WAIT_H} ساعة) دون وصول السعر إلى {w['pref']:.6g}"
+            elif (price - w["t1"]) * d >= 0:
+                why = "وصل السعر للهدف الأول قبل الدخول — فاتت"
+            elif (price - w["stop"]) * d <= 0:
+                why = "وصل السعر للوقف قبل الدخول — أُلغيت (وفّرنا خسارة)"
+            elif (price - w["pref"]) * d <= 0:
+                if not self.tg.cfg.get("enabled") or self.tg.cfg.get("paused"):
+                    why = "التنفيذ أُوقف أثناء الانتظار"
+                else:
+                    if not hasattr(self, "_open_lock"):
+                        self._open_lock = asyncio.Lock()
+                    msg = dict(w["msg"], status="new", note="")
+                    async with self._open_lock:
+                        note = await self._tg_open(w["p"], msg, allow_wait=False, from_pending=True)
+                    if note:
+                        why = note
+                    else:
+                        self._tg_mark(w["id"], "done", msg.get("note", "نُفّذت") + " (من أمر الانتظار ✅ بسعر أفضل)")
+                        continue
+            if why:
+                self._tg_mark(w["id"], "skip", why)
+                memory.log_event(f"⏳ أمر انتظار {sym}: {why}")
+                continue
+            keep.append(w)
+        memory.kv_set("tg_pending", keep)
+
+    # ---------------------------------------------------------------- 🎯 جني الأرباح المتدرج
+    async def _tg_ladder(self, pos, p):
+        m = pos.get("meta") or {}
+        levels, i = m.get("tg_ladder") or [], m.get("tg_ladder_i", 0)
+        if i >= len(levels):
+            return
+        long = pos["side"] == "long"
+        lvl = levels[i]
+        if not ((p >= lvl) if long else (p <= lvl)):
+            return
+        m["tg_ladder_i"] = i + 1
+        left = m.get("tg_ladder_n", len(levels) + 1) - i
+        try:
+            res = await self.broker.close_partial(pos, p, 1.0 / left)
+        except Exception as e:
+            res = None
+            memory.log_event(f"⚠️ تعذّر جني الربح عند الهدف {i + 1} في {pos['symbol']}: {e}", "warn")
+        if res:
+            fill, pnl = res
+            pos["realized"] = pos.get("realized", 0.0) + pnl
+        else:
+            m["tg_ladder_i"] = len(levels)  # الكمية صغيرة جداً للتقسيم: الباقي يجري للهدف الأخير
+        pos["partial"] = True
+        new_stop = pos["entry"] if i == 0 else levels[i - 1]
+        if (new_stop > pos["stop"]) if long else (new_stop < pos["stop"]):
+            await self.broker.update_stop(pos, new_stop)
+        m["tg_hits"] = i + 1
+        sym = pos["symbol"].split("/")[0]
+        memory.log_event(f"🎯 {pos['symbol']}: تحقق الهدف {i + 1}" + (f" — أُغلق جزء ({res[1]:+.2f}$)" if res else "") +
+                         f" · الوقف الآن {pos['stop']:.6g}", "trade")
+        if res:
+            notify.send(f"🎯 {sym}: الهدف {i + 1} ✅ {res[1]:+.2f}$", f"أُغلق جزء من الصفقة، والوقف رُفع إلى {pos['stop']:.6g}.",
+                        tags=["dart"])
+
+    # ---------------------------------------------------------------- استقبال الرسائل
     async def _tg_handle(self, msg):
-        """رسالة جديدة من القناة: توصية => تنفيذ بحماية ثابتة. متابعة (إغلاق/نقل الوقف) => على صفقتها."""
+        """رسالة جديدة من القناة: توصية => تتبع افتراضي + تنفيذ بحماية ثابتة. متابعة => على صفقتها. ادعاء => يُقارن بالسوق."""
         bases = {s.split("/")[0] for s in (getattr(self.spot, "markets", None) or {}) if s.endswith("/USDT")} or \
                 {s.split("/")[0] for s in self.universe}
         p = tgparse.parse(msg["text"], bases)
@@ -1294,13 +1507,15 @@ class Agent:
             msg.update(status=status, note=note)
             memory.log_event(f"📨 توصية {msg['parsed'] or ''}: {note}")
 
-        if time.time() - msg["ts"] > self.TG_MAX_AGE or msg["ts"] < float(self.tg.cfg.get("since") or 0):
-            return skip("رسالة قديمة (قبل بدء المتابعة) — لا تُنفّذ", "skip_old")
-        sig_like = tgparse.is_signal(p) and (p["stop"] or p["entries"])
+        if time.time() - msg["ts"] > self.TG_MAX_AGE:
+            return skip("رسالة قديمة — لا تُنفّذ", "skip_old")
+        sig_like = tgparse.is_signal(p) and bool(p["stop"] or p["entries"])
+        claim = None if sig_like else tgtrack.parse_claim(msg["text"])
+        claim_note = self._tg_claim(msg, p, claim) if claim is not None else None
         if (p["close"] or p["breakeven"]) and not sig_like:
             pos = self._tg_find(msg, p)
             if not pos:
-                return skip("أمر متابعة لكن لا توجد صفقة مفتوحة من القناة تخصه", "info")
+                return msg.update(status="info", note=claim_note or "أمر متابعة لكن لا توجد صفقة مفتوحة من القناة تخصه")
             price = self.prices.get(pos["symbol"]) or pos["entry"]
             if p["close"]:
                 await self._close(pos, price, "signal")
@@ -1309,12 +1524,20 @@ class Agent:
             if (pos["entry"] - pos["stop"]) * d > 0 and (price - pos["entry"]) * d > 0:
                 await self.broker.update_stop(pos, pos["entry"])
                 return msg.update(status="done", note=f"نُقل وقف {pos['symbol']} إلى سعر الدخول")
-            return skip("طلب نقل الوقف للدخول — السعر لم يتجاوز الدخول بعد، أُبقي الوقف كما هو", "info")
+            return msg.update(status="info", note="طلب نقل الوقف للدخول — السعر لم يتجاوز الدخول بعد، أُبقي الوقف كما هو")
+        if claim_note:
+            return msg.update(status="info", note=claim_note)
         if not tgparse.is_signal(p):
             return msg.update(status="info", note="ليست توصية")
+        try:
+            await self._tg_track_add(msg, p)  # 🧪 كل توصية تُتابع على الورق، نُفّذت أم لا
+        except Exception as e:
+            log.warning(f"tg track add: {e}")
         cfg = self.tg.cfg
+        if msg["ts"] < float(cfg.get("since") or 0):
+            return skip("قبل بدء المتابعة — تُتابع على الورق فقط", "skip_old")
         if not cfg.get("enabled"):
-            return skip("التنفيذ متوقف (فعّله من الإعدادات)")
+            return skip("التنفيذ متوقف (فعّله من الإعدادات) — تُتابع على الورق فقط")
         if cfg.get("paused"):
             return skip(f"التنفيذ موقوف تلقائياً: {cfg['paused']}")
         if not p["stop"]:
@@ -1322,31 +1545,42 @@ class Agent:
         if not hasattr(self, "_open_lock"):
             self._open_lock = asyncio.Lock()
         async with self._open_lock:
-            note = await self._tg_open(p, msg)
+            note = await self._tg_open(p, msg, allow_wait=bool(cfg.get("limit_entry", True)))
         if note:
             skip(note)
 
-    async def _tg_open(self, p, msg):
-        """يرجع سبب التجاوز (نص) أو None عند التنفيذ."""
+    def _tg_limits(self, from_pending):
+        """🚦 حدود القناة: عدد يومي، صفقات مفتوحة معاً. يرجع سبب الرفض أو None."""
+        cfg = self.tg.cfg
+        _, n_today = self._tg_today()
+        if n_today >= int(cfg.get("max_day") or 5):
+            return f"🚦 بلغ الحد اليومي لتوصيات القناة ({int(cfg.get('max_day') or 5)} صفقات اليوم)"
+        n_open = sum(1 for x in self.broker.positions.values() if x.get("strategy") == "telegram")
+        n_pend = 0 if from_pending else len(memory.kv_get("tg_pending", []) or [])
+        if n_open + n_pend >= int(cfg.get("max_open") or 3):
+            return f"🚦 بلغ الحد الأقصى لصفقات القناة المفتوحة معاً ({int(cfg.get('max_open') or 3)})"
+        return None
+
+    async def _tg_open(self, p, msg, allow_wait=True, from_pending=False):
+        """يرجع سبب التجاوز (نص) أو None عند التنفيذ أو إنشاء أمر انتظار."""
         if self.risk.frozen:
             return f"التداول مجمّد: {self.risk.frozen_reason}"
         if len(self.broker.positions) >= settings.max_open_positions:
             return "الحد الأقصى للصفقات المفتوحة"
+        lim = self._tg_limits(from_pending)
+        if lim:
+            return lim
         sym = f"{p['symbol']}/USDT"
         if any(x["symbol"] == sym for x in self.broker.positions.values()):
             return f"توجد صفقة مفتوحة على {sym}"
-        price = self.prices.get(sym)
+        if not from_pending and any(w["sym"] == sym for w in memory.kv_get("tg_pending", []) or []):
+            return f"يوجد أمر انتظار على {sym}"
+        price = await self._tg_price(sym)
         if not price:
-            try:
-                price = float((await self.spot.fetch_ticker(sym))["last"])
-            except Exception:
-                return f"{sym} غير متاحة على Binance"
-        # مقياس السعر: بعض القنوات تكتب سعر عقد 1000PEPE وBinance Spot يعرض PEPE (فرق ×1000)
-        ref = (sum(p["entries"][:2]) / len(p["entries"][:2])) if p["entries"] else float(p["stop"])
-        import math
-        k = min((1.0, 1e3, 1e-3, 1e6, 1e-6), key=lambda k: abs(math.log(ref / (price * k))))
-        if abs(math.log(ref / (price * k))) > math.log(1.35):
-            return f"سعر التوصية ({ref:g}) لا يطابق سعر {sym} في السوق ({price:g})"
+            return f"{sym} غير متاحة على Binance"
+        k, err = self._tg_scale(p, price)
+        if err:
+            return err
         if k != 1.0:
             p = dict(p, entries=[x / k for x in p["entries"]], targets=[x / k for x in p["targets"]], stop=p["stop"] / k)
         side, stop = p["side"], float(p["stop"])
@@ -1362,20 +1596,35 @@ class Agent:
             return f"السعر الحالي ({price:g}) تجاوز الوقف أو قريب جداً منه"
         if dist > price * 0.25:
             return "الوقف بعيد جداً (أكثر من 25%) — مخاطرة غير منطقية"
-        if p["entries"]:
-            lo, hi = min(p["entries"]), max(p["entries"])
-            if (d == 1 and price > hi * (1 + self.TG_ZONE_TOL)) or (d == -1 and price < lo * (1 - self.TG_ZONE_TOL)):
-                return f"السعر ({price:g}) ابتعد عن منطقة الدخول ({lo:g}–{hi:g}) — فاتت الفرصة"
         tgts = [t for t in p["targets"] if (t - price) * d > price * 0.002]
         if p["targets"] and len(tgts) < len(p["targets"]):
             return "السعر وصل للهدف الأول أو تجاوزه — فاتت الفرصة"
-        target = (tgts[1] if len(tgts) >= 2 else tgts[0]) if tgts else price + d * 2 * dist
-        tp1_r = (tgts[0] - price) * d / dist if len(tgts) >= 2 else 9.9
         base = p["symbol"]
         meme = self.is_meme(sym) or base in MEME_BASES
         spot_only = (not has_futures(self.fut, sym)) or self.futures_empty() or meme or p.get("market") == "spot"
         if spot_only and side == "short":
             return "البيع على المكشوف يحتاج عقود (غير متاحة لهذه العملة/الحساب)"
+        # ⏳ الشراء من أسفل منطقة الدخول: ننتظر السعر بدل الشراء الفوري بسعر السوق
+        if allow_wait and len(p["entries"]) >= 2:
+            lo, hi = min(p["entries"]), max(p["entries"])
+            pref = lo + 0.35 * (hi - lo) if d == 1 else hi - 0.35 * (hi - lo)
+            if (price - pref) * d > price * 0.001:
+                pend = memory.kv_get("tg_pending", []) or []
+                pend.append({"id": msg["id"], "msg": {k_: msg.get(k_) for k_ in ("id", "ts", "text", "reply_to")},
+                             "p": dict(p, entries=[x * k for x in p["entries"]], targets=[x * k for x in p["targets"]],
+                                       stop=(soft if soft else stop) * k),
+                             "sym": sym, "side": side, "pref": pref, "t1": tgts[0] if tgts else price + d * 2 * dist,
+                             "stop": soft if soft else stop, "created": time.time(), "exp": time.time() + self.TG_WAIT_H * 3600})
+                memory.kv_set("tg_pending", pend)
+                msg.update(status="wait", note=f"⏳ أمر انتظار: يدخل عند {pref:.6g} (الجزء {'الأسفل' if d == 1 else 'الأعلى'} من منطقة الدخول) "
+                                               f"بدل {price:.6g} الآن — حتى {self.TG_WAIT_H} ساعة")
+                memory.log_event(f"⏳ {sym}: {msg['note']}")
+                return None
+        if p["entries"]:
+            lo, hi = min(p["entries"]), max(p["entries"])
+            if (d == 1 and price > hi * (1 + self.TG_ZONE_TOL)) or (d == -1 and price < lo * (1 - self.TG_ZONE_TOL)):
+                return f"السعر ({price:g}) ابتعد عن منطقة الدخول ({lo:g}–{hi:g}) — فاتت الفرصة"
+        target = tgts[-1] if tgts else price + d * 2 * dist
         market = "spot" if spot_only else "futures"
         lev = 1 if market == "spot" else max(1, min(int(p.get("leverage") or 3), int(self.tg.cfg.get("max_lev") or 5), 5))
         risk_pct = min(0.02, max(0.002, float(self.tg.cfg.get("risk") or 0.01)))
@@ -1384,35 +1633,54 @@ class Agent:
         notional = qty * price
         free = self.equity - sum(x["notional"] / x["leverage"] for x in self.broker.positions.values())
         cap = free * (0.95 if market == "spot" else 0.9 * lev)
+        # 🚦 حصة القناة من الرصيد: لا تحجز توصيات القناة أكثر من هذه النسبة
+        share = float(self.tg.cfg.get("max_share") or 0.6)
+        tg_used = sum(x["notional"] / x["leverage"] for x in self.broker.positions.values() if x.get("strategy") == "telegram")
+        cap = min(cap, max(0.0, self.equity * share - tg_used) * lev)
         if notional > cap:
-            k = cap / notional
-            qty, notional, risk_usd = qty * k, cap, risk_usd * k
+            f_ = cap / notional
+            qty, notional, risk_usd = qty * f_, cap, risk_usd * f_
         if notional < 6:
-            return "الرصيد المتاح لا يكفي لحد Binance الأدنى"
+            return f"🚦 حصة القناة من الرصيد ({share:.0%}) أو الرصيد المتاح لا يكفي لصفقة جديدة"
         sz = {"qty": qty, "notional": notional, "leverage": lev, "risk_usd": risk_usd, "margin": notional / lev,
               "risk_pct": risk_usd / self.equity}
         sig = Signal("telegram", side, price, stop, target, 0.6, [])
         market, sz = self._fit_min_notional(sym, market, sig, sz, price, meme)
         if not sz:
             return "حد Binance الأدنى للصفقة يتطلب مخاطرة أعلى من المسموح"
+        # 🎯 توزيع جني الأرباح على الأهداف (بقدر ما يسمح الحد الأدنى لـ Binance لكل جزء)
+        ladder = []
+        if len(tgts) >= 2:
+            mc = self._min_cost(sym, market)
+            parts = max(1, min(len(tgts), 6, int(sz["notional"] / (mc * 1.1))))
+            if parts >= 2:
+                idx = sorted({round(i * (len(tgts) - 1) / (parts - 1)) for i in range(parts)})
+                levels = [tgts[i] for i in idx]
+                ladder, target = levels[:-1], levels[-1]
+            else:
+                target = tgts[1]
         ch = (self.tg.cfg.get("channel") or {}).get("title", "القناة")
-        genome = dict(GENOME_DEFAULT, be=99.0, gb=1.0, pg=2.0, tp1=tp1_r if tp1_r < 1.9 else 2.0)
+        tp1_r = (tgts[0] - price) * d / dist if len(tgts) >= 2 and not ladder else 9.9
+        genome = dict(GENOME_DEFAULT, be=99.0, gb=1.0, pg=2.0, tp1=tp1_r if tp1_r < 1.9 else 9.9)
         pos = {"symbol": sym, "market": market, "side": side, "qty": sz["qty"], "leverage": sz["leverage"],
                "stop": stop, "init_stop": stop, "target": target, "atr": dist, "strategy": "telegram", "regime": "TG",
                "features": [], "reasons": [f"📨 {ch}", tgparse.describe(p)], "risk_usd": sz["risk_usd"], "conf": 0.6,
                "genome": genome, "council": None, "meme": meme,
                "meta": {"tg_msg": msg["id"], "tg_targets": tgts, "tg_soft": soft, "tg_tf": p.get("stop_tf"),
-                        "tg_text": msg["text"][:600], "tg_parsed": tgparse.describe(p), "tg_ch": ch}}
+                        "tg_ladder": ladder, "tg_ladder_n": len(ladder) + 1, "tg_ladder_i": 0, "tg_hits": 0,
+                        "tg_text": (msg.get("text") or "")[:600], "tg_parsed": tgparse.describe(p), "tg_ch": ch}}
         try:
             pos = await self.broker.open(pos, price)
         except Exception as e:
             return f"فشل الفتح على Binance: {str(e)[:150]}"
+        self._tg_count_exec()
         side_ar = "شراء" if side == "long" else "بيع"
-        msg.update(status="done", note=f"نُفّذت: {side_ar} {sym} ({market} x{pos['leverage']}) · مخاطرة {pos['risk_usd']:.2f}$")
+        lad = f" · جني متدرج على {len(ladder) + 1} أهداف" if ladder else ""
+        msg.update(status="done", note=f"نُفّذت: {side_ar} {sym} ({market} x{pos['leverage']}) · مخاطرة {pos['risk_usd']:.2f}${lad}")
         sl_txt = f"وقف بإغلاق شمعة {tgparse.TF_AR.get(p['stop_tf'])} {soft:.6g} (وقف طوارئ على المنصة {stop:.6g})" if soft else f"وقف {stop:.6g}"
         memory.log_event(f"📨 فتح {side_ar} {sym} ({market} x{pos['leverage']}) من توصية «{ch}» | دخول {pos['entry']:.6g} "
-                         f"· {sl_txt} · هدف {target:.6g} | مخاطرة {pos['risk_usd']:.2f}$", "trade")
-        notify.send(f"📨 {side_ar} {p['symbol']} من القناة", f"دخول {pos['entry']:.6g} · وقف {stop:.6g} · هدف {target:.6g}\n"
+                         f"· {sl_txt} · هدف أخير {target:.6g}{lad} | مخاطرة {pos['risk_usd']:.2f}$", "trade")
+        notify.send(f"📨 {side_ar} {p['symbol']} من القناة", f"دخول {pos['entry']:.6g} · وقف {stop:.6g} · هدف {target:.6g}{lad}\n"
                     f"المخاطرة: {pos['risk_usd']:.2f}$", tags=["incoming_envelope"])
         return None
 

@@ -303,6 +303,14 @@ async def tg_ctl(req: Request):
                         upd["since"] = time.time()  # يبدأ من لحظة التشغيل: ما قبلها منتهٍ
             if "risk" in b:
                 upd["risk"] = min(0.02, max(0.0025, float(b["risk"])))
+            if "max_day" in b:
+                upd["max_day"] = int(min(50, max(1, int(b["max_day"]))))
+            if "max_open" in b:
+                upd["max_open"] = int(min(10, max(1, int(b["max_open"]))))
+            if "max_share" in b:
+                upd["max_share"] = min(1.0, max(0.1, float(b["max_share"])))
+            if "limit_entry" in b:
+                upd["limit_entry"] = bool(b["limit_entry"])
             if "sub_cost" in b:
                 upd["sub_cost"] = max(0.0, min(10000.0, float(b["sub_cost"] or 0)))
             if "max_lev" in b:
