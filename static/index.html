@@ -258,6 +258,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
 <section class="tab" id="t-set">
   <div class="jump" id="j-set"></div>
   <div class="card" id="sec-bn" data-k="bn"><h2>🔗 ربط Binance</h2><div id="bn"><div class="sk"></div><div class="sk s2"></div></div></div>
+  <div class="card" id="sec-tg" data-k="tg"><h2>📨 توصيات تيليجرام</h2><div id="tg"><div class="sk"></div></div></div>
   <div class="card" id="sec-ctl" data-k="ctl"><h2>التحكم</h2>
     <div class="btns">
       <button id="bstart" onclick="ctl('start')">▶️ تشغيل الدخول</button>
@@ -380,6 +381,51 @@ document.querySelectorAll('.card[data-k]').forEach(c=>{const k=c.dataset.k,h=c.q
   if(!c.classList.contains('closed')){if(k==='chart'){initChart();chart&&chart.applyOptions({width:$('chart').clientWidth})}if(k==='ghosts')gChart&&gChart.applyOptions({width:$('gch').clientWidth});if(k==='chlog')loadChangelog()}})});
 for(const t of['trades','mkt','brain','set']){const j=$('j-'+t);if(!j)continue;
  j.innerHTML=[...$('t-'+t).querySelectorAll('.card[id^="sec-"]')].map(c=>`<button onclick="go('${t}','${c.id}')">${c.querySelector('h2').childNodes[0].textContent.trim().replace(/[-—].*$/,'').slice(0,22)}</button>`).join('')}
+let TG_BUSY=false,TG_CH=null,TG_ERR='';
+const tgEsc=x=>String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
+async function tgAct(action,extra={}){if(TG_BUSY)return;TG_BUSY=true;TG_ERR='';renderTG();
+ try{const r=await api('/api/tg',{method:'POST',body:JSON.stringify({action,...extra})});
+  if(action==='channels')TG_CH=r.channels;
+  if(action==='select'||action==='logout')TG_CH=null;
+  TG_BUSY=false;await refresh();return r}
+ catch(e){TG_ERR=e&&e.message?e.message:'خطأ'}TG_BUSY=false;renderTG()}
+function tgStart(){tgAct('start',{api_id:$('tga').value.trim(),api_hash:$('tgh').value.trim(),phone:$('tgp').value.trim()})}
+function tgPick(i){const c=TG_CH[i];if(confirm('متابعة قناة «'+c.title+'» وتنفيذ توصياتها؟'))tgAct('select',{id:c.id,title:c.title})}
+function tgToggle(on){if(on&&!confirm('⚠️ سيفتح الوكيل صفقات بأموالك الحقيقية فور نشر القناة لأي توصية.\n\nالحماية الثابتة: لا تنفيذ بلا وقف خسارة · رافعة 5x كحد أقصى · لا عملات ميم على العقود · تجاوز التوصية إذا ابتعد السعر · إيقاف تلقائي إذا خسرت القناة.\n\nمتأكد؟'))return;tgAct('settings',{enabled:on})}
+function renderTG(){if(!S||!$('tg'))return;const t=S.tg||{};let h='';
+ const busy=TG_BUSY?'<div class="reasons">⏳ لحظة…</div>':'',err=TG_ERR?`<div class="reasons dn">⚠️ ${tgEsc(TG_ERR)}</div>`:'';
+ if(!t.available){$('tg').innerHTML='<div class="reasons">⏳ يجري تثبيت مكتبة تيليجرام على السيرفر — حدّث الصفحة بعد دقيقتين.</div>';return}
+ if(!t.authorized){
+  if(t.login_step==='code')h+=`<div class="ev"><b>2) أدخل الرمز</b><div class="reasons">وصلك رمز من حساب <b>Telegram</b> الرسمي داخل تطبيق تيليجرام (وليس SMS غالباً).</div>
+   <input id="tgc" placeholder="الرمز مثل 12345" inputmode="numeric" dir="ltr" autocomplete="one-time-code"><div class="btns"><button class="pri" onclick="tgAct('code',{code:$('tgc').value})">تأكيد</button></div></div>`;
+  else if(t.login_step==='password')h+=`<div class="ev"><b>3) كلمة مرور التحقق بخطوتين</b><div class="reasons">حسابك عليه كلمة مرور إضافية (Two-Step Verification). اكتبها هنا.</div>
+   <input id="tgw" type="password" placeholder="كلمة مرور تيليجرام" autocomplete="current-password"><div class="btns"><button class="pri" onclick="tgAct('password',{password:$('tgw').value})">دخول</button></div></div>`;
+  else{h+=`<div class="reasons">يتابع الوكيل قناة توصياتك (حتى المدفوعة والمقفلة للنسخ) عبر حسابك، وينفّذ كل توصية فور نشرها على Binance.</div>`+
+   info(`<b>الحصول على api_id و api_hash (مرة واحدة):</b><br>1) افتح من Safari: <a href="https://my.telegram.org" target="_blank" rel="noopener" dir="ltr">my.telegram.org</a><br>2) اكتب رقمك بالصيغة الدولية (مثل <span dir="ltr">+973…</span>) ← Next.<br>3) يصلك رمز داخل تطبيق تيليجرام من حساب Telegram — اكتبه ← Sign In.<br>4) اضغط <b>API development tools</b>.<br>5) املأ: App title = <b>agent</b> · Short name = <b>agent123</b> · Platform = <b>Other</b> ← <b>Create application</b>.<br>6) انسخ <b>App api_id</b> (أرقام) و <b>App api_hash</b> (نص طويل) وألصقهما هنا.<br><br>⚠️ لا تشارك هذين الرقمين مع أحد.`,'📖 الخطوات بالتفصيل')+
+   `<div class="ev" style="margin-top:6px"><b>1) بيانات الربط</b>
+   <input id="tga" placeholder="api_id" inputmode="numeric" dir="ltr" autocomplete="off">
+   <input id="tgh" placeholder="api_hash" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false">
+   <input id="tgp" placeholder="+9733xxxxxxx" inputmode="tel" dir="ltr" autocomplete="tel">
+   <div class="btns"><button class="pri" onclick="tgStart()">📩 أرسل الرمز</button></div></div>`}
+  $('tg').innerHTML=h+busy+err;return}
+ h+=`<div class="row"><div><b>👤 ${tgEsc((t.me||{}).name||'حسابك')}</b><div class="reasons">${t.connected?'🟢 متصل':'🟡 يعيد الاتصال…'}${t.error?' · '+tgEsc(t.error):''}</div></div><button onclick="if(confirm('فصل حساب تيليجرام؟'))tgAct('logout')">فصل</button></div>`;
+ const ch=t.channel;
+ h+=`<div class="row"><div><b>📢 القناة</b><div class="reasons">${ch?tgEsc(ch.title):'لم تُختر بعد'}</div></div><button onclick="tgAct('channels')">${ch?'تغيير':'اختيار القناة'}</button></div>`;
+ if(TG_CH)h+=`<div class="ev"><b>اختر قناة التوصيات:</b>${TG_CH.length?TG_CH.map((c,i)=>`<div class="row" style="padding:6px 0"><span>${c.channel?'📢':'👥'} ${tgEsc(c.title)}</span><button onclick="tgPick(${i})">اختيار</button></div>`).join(''):'<div class="reasons">لا توجد قنوات في حسابك</div>'}<div class="btns"><button onclick="TG_CH=null;renderTG()">إلغاء</button></div></div>`;
+ if(ch){
+  if(t.paused)h+=`<div class="reasons dn"><b>⛔ موقوف تلقائياً:</b> ${tgEsc(t.paused)}</div>`;
+  h+=`<div class="row"><div><b>⚡ التنفيذ التلقائي</b><div class="reasons">${t.enabled&&!t.paused?'🟢 يعمل — كل توصية جديدة تُنفّذ فوراً':'⚪ متوقف'}</div></div><button class="${t.enabled?'':'pri'}" onclick="tgToggle(${!t.enabled||!!t.paused})">${t.enabled&&!t.paused?'إيقاف':'تشغيل'}</button></div>`;
+  const rk=[[0.005,'0.5%'],[0.01,'1%'],[0.02,'2%']].map(([v,l])=>`<button class="${Math.abs((t.risk||0.01)-v)<1e-6?'pri':''}" onclick="tgAct('settings',{risk:${v}})">${l}</button>`).join('');
+  const lv=[1,2,3,5].map(v=>`<button class="${(t.max_lev||5)==v?'pri':''}" onclick="tgAct('settings',{max_lev:${v}})">${v}x</button>`).join('');
+  h+=`<div class="ev"><b>🎯 المخاطرة لكل توصية</b><div class="reasons">الخسارة لو ضُرب الوقف = هذه النسبة من رصيدك (~${f2((S.equity||0)*(t.risk||0.01))}$)</div><div class="btns">${rk}</div>
+   <b style="display:block;margin-top:8px">⚙️ أقصى رافعة</b><div class="reasons">حتى لو طلبت القناة 20x، لا يتجاوز الوكيل هذا الحد</div><div class="btns">${lv}</div></div>`;
+  const st=t.stats||{};
+  if(st.n)h+=`<div class="reasons">📊 نتائج القناة: <span class="num">${st.n}</span> صفقة · رابحة <span class="num">${st.wins}</span> · متوسط <span class="num ${st.avg_r>=0?'up':'dn'}">${st.avg_r>=0?'+':''}${f2(st.avg_r)}R</span> · صافي <span class="num ${st.pnl>=0?'up':'dn'}">${f2(st.pnl)}$</span>${t.open?` · مفتوحة الآن ${t.open}`:''}</div>`;
+  const ic={done:'✅',skip:'⏭️',skip_old:'🕰️',info:'💬',error:'⚠️',old:'🕰️',new:'⏳'};
+  const ms=t.msgs||[];
+  h+=`<div class="ev"><div style="display:flex;justify-content:space-between;align-items:center"><b>📥 آخر الرسائل</b><button onclick="tgAct('refresh')">🔄</button></div>${ms.length?ms.map(m=>`<details style="margin-top:6px"><summary>${ic[m.status]||'💬'} ${m.parsed?tgEsc(m.parsed):'<span class="mut">'+tgEsc((m.text||'').slice(0,60))+'</span>'} <span class="mut">· ${ago(m.ts)}</span></summary><div class="reasons">${m.note?'<b>'+tgEsc(m.note)+'</b><br>':''}<span style="white-space:pre-wrap">${tgEsc(m.text)}</span></div></details>`).join(''):'<div class="reasons">لا رسائل بعد — ستظهر هنا فور نشرها</div>'}</div>`;
+  h+=info(`<b>كيف يعمل؟</b><br>• يقرأ القناة لحظياً ويفهم التوصية (العملة، الاتجاه، الدخول، الأهداف، الوقف، الرافعة) بالعربي والإنجليزي.<br>• ينفّذ فقط التوصيات الجديدة (أقل من 3 دقائق) — القديمة لا تُنفّذ.<br>• <b>حماية ثابتة لا تُلغى:</b> لا تنفيذ بلا وقف · رافعة 5x كحد أقصى · لا عملات ميم على العقود (Spot فقط) · يتجاوز التوصية إذا ابتعد السعر عن الدخول أكثر من 1.5% · يوقف القناة تلقائياً إذا كان متوسطها ≤ −0.3R بعد 10 صفقات.<br>• الهدف: الهدف الثاني إن وُجد (ويأخذ جزءاً من الربح عند الأول وينقل الوقف للدخول)، وإلا الهدف الأول.<br>• رسائل المتابعة مثل «أغلق» أو «انقل الوقف للدخول» تُطبّق على صفقتها.<br>• الوكيل لا يرسل أي رسالة ولا يغيّر شيئاً في حسابك.`)}
+ $('tg').innerHTML=h+busy+err}
 const info=(html,label='ⓘ ما معنى هذا؟')=>`<details class="info"><summary>${label}</summary><div>${html}</div></details>`;
 const EXIT={guard:'🛡️ حارس الأرباح',giveback:'📉 إرجاع الربح',breakeven:'💰 تعادل بعد ربح جزئي',exchange_target:'هدف المنصة',stop:'وقف الخسارة',trailing:'الوقف المتحرك',target:'الهدف',timeout:'انتهاء المدة',kill:'مفتاح الطوارئ',regime:'تغيّر حالة السوق',exchange_stop:'وقف المنصة'};
 let mChart,mSeries;
@@ -494,7 +540,7 @@ async function loadChart(){const s=$('sym').value;if(!s||!cs)return;try{const d=
 let LOADED_VER=null;
 function hardRefresh(){$('rfb').classList.add('spin');setTimeout(()=>location.reload(),250)}
 function render(s){S=s;for(const[f,a]of[[renderWhy,s],[renderStrip,s],[renderHealth,s.health],[renderSafe,s],[renderEvMini,s],[renderCal,(s.perf||{}).daily]])try{f(a)}catch(e){console.log(e)}if(s.strategy_names)Object.assign(STR,s.strategy_names);try{renderGate(s)}catch(e){console.log(e)}if(s.version){if(LOADED_VER===null)LOADED_VER=s.version;else if(s.version!==LOADED_VER)$('upd').style.display='block'}try{renderPerf(s)}catch(e){console.log(e)}
- for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
+ for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
  try{renderGhosts(s)}catch(e){console.log(e)}$('ver').textContent=s.version||'—';
  $('mode').textContent=s.mode.toUpperCase();$('mode').className='pill '+(s.mode==='live'?'w':'on');
  $('run').textContent=s.frozen?'مُجمَّد':s.running?'يعمل':'متوقف';$('run').className='pill '+(s.frozen?'off':s.running?'on':'w');

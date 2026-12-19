@@ -225,7 +225,7 @@ class Precision:
         with memory._conn() as c:
             rows = c.execute(
                 "SELECT strategy, side, features, meta, entry, stop, target, r_mult, opened, closed, market FROM trades "
-                "WHERE closed IS NOT NULL AND r_mult IS NOT NULL AND market NOT IN ('near','explore_near') "
+                "WHERE closed IS NOT NULL AND r_mult IS NOT NULL AND market NOT IN ('near','explore_near') AND strategy!='telegram' "
                 "ORDER BY opened DESC LIMIT ?", (limit,)).fetchall()
         out = []
         for r in rows:

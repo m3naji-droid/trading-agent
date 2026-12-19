@@ -16,7 +16,7 @@ from . import notify, performance
 from .indicators import enrich
 from .regime import detect_regime, HIGH_RISK, TREND_UP, TREND_DOWN, LABELS_AR
 from . import smc as smc_mod
-from .strategies import run_all, apply_orderflow, features, metrics, STRATEGY_AR, STRATEGIES, ORIGINAL
+from .strategies import run_all, apply_orderflow, features, metrics, STRATEGY_AR, STRATEGIES, ORIGINAL, Signal
 from .cross import add_btc_link, add_rs, add_funding, rs_panel
 from .darwin import accepts
 from . import study, execution
@@ -33,6 +33,9 @@ from .precision import Precision, session_of
 from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
 from .exitaudit import ExitAudit, RULES as EXIT_RULES
+from .telegram import TelegramSignals
+from . import tgparse
+from .darwin import DEFAULT as GENOME_DEFAULT
 from .config import fee_for
 from .macro import Rotation
 from .orderflow import LiquidationTracker, snapshot
@@ -49,7 +52,8 @@ FRESH_WINDOW = 150    # يُسمح بالدخول فقط خلال أول دقي�
 EXIT_AR = {"guard": "حارس الأرباح", "giveback": "قاعدة إرجاع الربح", "breakeven": "وقف التعادل بعد ربح جزئي",
            "exchange_target": "هدف المنصة", "stop": "وقف الخسارة", "trailing": "الوقف المتحرك", "target": "الهدف", "timeout": "انتهاء المدة",
            "kill": "مفتاح الطوارئ", "regime": "تغيّر حالة السوق", "exchange_stop": "وقف المنصة",
-           "emergency": "إغلاق طارئ (الخسارة تجاوزت الحد)", "protect": "إغلاق احترازي (لا وقف على المنصة)"}
+           "emergency": "إغلاق طارئ (الخسارة تجاوزت الحد)", "protect": "إغلاق احترازي (لا وقف على المنصة)",
+           "signal": "أمر من قناة التوصيات"}
 # عملات ميمية: سيولة ضعيفة وقفزات عنيفة => Spot فقط، لا عقود ولا بيع على المكشوف
 MEME_BASES = {"TRUMP", "MELANIA", "WLFI", "PEPE", "SHIB", "BONK", "WIF", "FLOKI", "PENGU", "FARTCOIN", "MEME", "TURBO",
               "POPCAT", "NEIRO", "BOME", "PNUT", "MOODENG", "SPX", "GOAT", "ACT", "BRETT", "MEW", "DOGS", "NOT", "BABYDOGE",
@@ -99,6 +103,8 @@ class Agent:
         self.precision = Precision()
         self.autopsy = Autopsy()
         self.exit_audit = ExitAudit()
+        self.tg = TelegramSignals()
+        self.tg.on_message = self.on_tg_message
         self._btc_mtf = 0
         self._closed_ids = set()
         self._closed_pnl = 0.0      # ربح/خسارة صفقات الوكيل المغلقة منذ التشغيل
@@ -191,6 +197,7 @@ class Agent:
         asyncio.create_task(self.mood_loop())
         asyncio.create_task(self.smart_loop())
         asyncio.create_task(self.precision_loop())
+        asyncio.create_task(self.tg_loop())
         asyncio.create_task(self.loop())
 
     async def loop(self):
@@ -961,12 +968,13 @@ class Agent:
                     return
         # خروج زمني ذكي: 3 أيام بدون تقدم
         r_now = ((p - pos["entry"]) if long else (pos["entry"] - p)) / risk if risk else 0
-        if time.time() - pos["opened"] > 72 * 3600 and r_now < 0.5 and self.exit_audit.on("timeout"):
+        tg_ = pos.get("strategy") == "telegram"  # توصيات القناة: وقفها وهدفها فقط، بلا خروج من اجتهاد الوكيل
+        if time.time() - pos["opened"] > 72 * 3600 and r_now < 0.5 and self.exit_audit.on("timeout") and not tg_:
             await self._close(pos, p, "timeout")
             return
         reg = self.analysis.get(pos["symbol"], {}).get("regime")
         if (long and reg == TREND_DOWN or not long and reg == TREND_UP or reg == HIGH_RISK) and r_now > 0.3 \
-                and self.exit_audit.on("regime"):
+                and self.exit_audit.on("regime") and not tg_:
             await self._close(pos, p, "regime")
 
     async def _partial(self, pos, price, tp1):
@@ -1114,6 +1122,174 @@ class Agent:
                                      "لا يُحسب ربحاً أو خسارة للوكيل")
         self._eq_prev, self._agent_prev = self.equity, agent
 
+    # ================================================================ 📨 توصيات تيليجرام
+    TG_MAX_AGE = 180        # لا تُنفّذ توصية عمرها أكثر من 3 دقائق
+    TG_ZONE_TOL = 0.015     # ابتعاد مسموح عن منطقة الدخول
+
+    def tg_trades(self):
+        c = memory._conn()
+        try:
+            rows = c.execute("SELECT r_mult, pnl FROM trades WHERE strategy='telegram' AND mode=? AND shadow=0 "
+                             "AND closed IS NOT NULL ORDER BY closed", (self.mode,)).fetchall()
+        finally:
+            c.close()
+        return [(r[0] or 0.0, r[1] or 0.0) for r in rows]
+
+    def tg_summary(self):
+        s = self.tg.summary()
+        tr = self.tg_trades()
+        n = len(tr)
+        s["stats"] = {"n": n, "wins": sum(1 for r, _ in tr if r > 0), "avg_r": sum(r for r, _ in tr) / n if n else 0.0,
+                      "pnl": sum(p for _, p in tr)}
+        s["open"] = sum(1 for p in self.broker.positions.values() if p.get("strategy") == "telegram") if self.broker else 0
+        return s
+
+    async def tg_loop(self):
+        await asyncio.sleep(20)
+        while True:
+            try:
+                await self.tg.keepalive()
+                tr = self.tg_trades()
+                if len(tr) >= 10 and not self.tg.cfg.get("paused"):
+                    avg = sum(r for r, _ in tr[-20:]) / len(tr[-20:])
+                    if avg <= -0.3:
+                        why = f"القناة تخسر بوضوح: متوسط {avg:+.2f}R في آخر {len(tr[-20:])} توصية"
+                        self.tg.set(paused=why)
+                        memory.log_event(f"⛔ أُوقف تنفيذ توصيات تيليجرام تلقائياً — {why}", "error")
+                        notify.send("⛔ أُوقفت توصيات القناة", why + ". لإعادة التشغيل: الإعدادات ← توصيات تيليجرام.",
+                                    tags=["warning"], priority=4)
+            except Exception as e:
+                log.warning(f"tg_loop: {e}")
+            await asyncio.sleep(60)
+
+    def _tg_find(self, msg, p):
+        tg_pos = [x for x in self.broker.positions.values() if x.get("strategy") == "telegram"]
+        if msg.get("reply_to"):
+            for x in tg_pos:
+                if (x.get("meta") or {}).get("tg_msg") == msg["reply_to"]:
+                    return x
+        if p.get("symbol"):
+            for x in tg_pos:
+                if x["symbol"].split("/")[0] == p["symbol"]:
+                    return x
+        return tg_pos[0] if len(tg_pos) == 1 else None
+
+    async def on_tg_message(self, msg):
+        """رسالة جديدة من القناة: توصية => تنفيذ بحماية ثابتة. متابعة (إغلاق/نقل الوقف) => على صفقتها."""
+        bases = {s.split("/")[0] for s in (getattr(self.spot, "markets", None) or {}) if s.endswith("/USDT")} or \
+                {s.split("/")[0] for s in self.universe}
+        p = tgparse.parse(msg["text"], bases)
+        msg["parsed"] = tgparse.describe(p) if (p["symbol"] or p["side"]) else None
+
+        def skip(note, status="skip"):
+            msg.update(status=status, note=note)
+            memory.log_event(f"📨 توصية {msg['parsed'] or ''}: {note}")
+
+        if time.time() - msg["ts"] > self.TG_MAX_AGE:
+            return skip("رسالة قديمة — لا تُنفّذ (السعر تغيّر منذ نشرها)", "skip_old")
+        sig_like = tgparse.is_signal(p) and (p["stop"] or p["entries"])
+        if (p["close"] or p["breakeven"]) and not sig_like:
+            pos = self._tg_find(msg, p)
+            if not pos:
+                return skip("أمر متابعة لكن لا توجد صفقة مفتوحة من القناة تخصه", "info")
+            price = self.prices.get(pos["symbol"]) or pos["entry"]
+            if p["close"]:
+                await self._close(pos, price, "signal")
+                return msg.update(status="done", note=f"أُغلقت صفقة {pos['symbol']} حسب القناة")
+            d = 1 if pos["side"] == "long" else -1
+            if (pos["entry"] - pos["stop"]) * d > 0 and (price - pos["entry"]) * d > 0:
+                await self.broker.update_stop(pos, pos["entry"])
+                return msg.update(status="done", note=f"نُقل وقف {pos['symbol']} إلى سعر الدخول")
+            return skip("طلب نقل الوقف للدخول — السعر لم يتجاوز الدخول بعد، أُبقي الوقف كما هو", "info")
+        if not tgparse.is_signal(p):
+            return msg.update(status="info", note="ليست توصية")
+        cfg = self.tg.cfg
+        if not cfg.get("enabled"):
+            return skip("التنفيذ متوقف (فعّله من الإعدادات)")
+        if cfg.get("paused"):
+            return skip(f"التنفيذ موقوف تلقائياً: {cfg['paused']}")
+        if not p["stop"]:
+            return skip("🛡️ توصية بلا وقف خسارة — لا تُنفّذ (حماية ثابتة)")
+        if not hasattr(self, "_open_lock"):
+            self._open_lock = asyncio.Lock()
+        async with self._open_lock:
+            note = await self._tg_open(p, msg)
+        if note:
+            skip(note)
+
+    async def _tg_open(self, p, msg):
+        """يرجع سبب التجاوز (نص) أو None عند التنفيذ."""
+        if self.risk.frozen:
+            return f"التداول مجمّد: {self.risk.frozen_reason}"
+        if len(self.broker.positions) >= settings.max_open_positions:
+            return "الحد الأقصى للصفقات المفتوحة"
+        sym = f"{p['symbol']}/USDT"
+        if any(x["symbol"] == sym for x in self.broker.positions.values()):
+            return f"توجد صفقة مفتوحة على {sym}"
+        price = self.prices.get(sym)
+        if not price:
+            try:
+                price = float((await self.spot.fetch_ticker(sym))["last"])
+            except Exception:
+                return f"{sym} غير متاحة على Binance"
+        side, stop = p["side"], float(p["stop"])
+        d = 1 if side == "long" else -1
+        dist = (price - stop) * d
+        if dist <= price * 0.002:
+            return f"السعر الحالي ({price:g}) تجاوز الوقف أو قريب جداً منه"
+        if dist > price * 0.25:
+            return "الوقف بعيد جداً (أكثر من 25%) — مخاطرة غير منطقية"
+        if p["entries"]:
+            lo, hi = min(p["entries"]), max(p["entries"])
+            if (d == 1 and price > hi * (1 + self.TG_ZONE_TOL)) or (d == -1 and price < lo * (1 - self.TG_ZONE_TOL)):
+                return f"السعر ({price:g}) ابتعد عن منطقة الدخول ({lo:g}–{hi:g}) — فاتت الفرصة"
+        tgts = [t for t in p["targets"] if (t - price) * d > dist * 0.3]
+        if p["targets"] and not tgts:
+            return "السعر وصل للأهداف تقريباً — فاتت الفرصة"
+        target = (tgts[1] if len(tgts) >= 2 else tgts[0]) if tgts else price + d * 2 * dist
+        tp1_r = (tgts[0] - price) * d / dist if len(tgts) >= 2 else 9.9
+        base = p["symbol"]
+        meme = self.is_meme(sym) or base in MEME_BASES
+        spot_only = (not has_futures(self.fut, sym)) or self.futures_empty() or meme or p.get("market") == "spot"
+        if spot_only and side == "short":
+            return "البيع على المكشوف يحتاج عقود (غير متاحة لهذه العملة/الحساب)"
+        market = "spot" if spot_only else "futures"
+        lev = 1 if market == "spot" else max(1, min(int(p.get("leverage") or 3), int(self.tg.cfg.get("max_lev") or 5), 5))
+        risk_pct = min(0.02, max(0.002, float(self.tg.cfg.get("risk") or 0.01)))
+        risk_usd = self.equity * risk_pct
+        qty = risk_usd / dist
+        notional = qty * price
+        free = self.equity - sum(x["notional"] / x["leverage"] for x in self.broker.positions.values())
+        cap = free * (0.95 if market == "spot" else 0.9 * lev)
+        if notional > cap:
+            k = cap / notional
+            qty, notional, risk_usd = qty * k, cap, risk_usd * k
+        if notional < 6:
+            return "الرصيد المتاح لا يكفي لحد Binance الأدنى"
+        sz = {"qty": qty, "notional": notional, "leverage": lev, "risk_usd": risk_usd, "margin": notional / lev,
+              "risk_pct": risk_usd / self.equity}
+        sig = Signal("telegram", side, price, stop, target, 0.6, [])
+        market, sz = self._fit_min_notional(sym, market, sig, sz, price, meme)
+        if not sz:
+            return "حد Binance الأدنى للصفقة يتطلب مخاطرة أعلى من المسموح"
+        genome = dict(GENOME_DEFAULT, be=99.0, gb=1.0, pg=2.0, tp1=tp1_r if tp1_r < 1.9 else 2.0)
+        ch = (self.tg.cfg.get("channel") or {}).get("title", "القناة")
+        pos = {"symbol": sym, "market": market, "side": side, "qty": sz["qty"], "leverage": sz["leverage"],
+               "stop": stop, "init_stop": stop, "target": target, "atr": dist, "strategy": "telegram", "regime": "TG",
+               "features": [], "reasons": [f"📨 {ch}", tgparse.describe(p)], "risk_usd": sz["risk_usd"], "conf": 0.6,
+               "genome": genome, "council": None, "meme": meme, "meta": {"tg_msg": msg["id"], "tg_targets": tgts}}
+        try:
+            pos = await self.broker.open(pos, price)
+        except Exception as e:
+            return f"فشل الفتح على Binance: {str(e)[:150]}"
+        side_ar = "شراء" if side == "long" else "بيع"
+        msg.update(status="done", note=f"نُفّذت: {side_ar} {sym} ({market} x{pos['leverage']}) · مخاطرة {pos['risk_usd']:.2f}$")
+        memory.log_event(f"📨 فتح {side_ar} {sym} ({market} x{pos['leverage']}) من توصية «{ch}» | دخول {pos['entry']:.6g} "
+                         f"· وقف {stop:.6g} · هدف {target:.6g} | مخاطرة {pos['risk_usd']:.2f}$", "trade")
+        notify.send(f"📨 {side_ar} {p['symbol']} من القناة", f"دخول {pos['entry']:.6g} · وقف {stop:.6g} · هدف {target:.6g}\n"
+                    f"المخاطرة: {pos['risk_usd']:.2f}$", tags=["incoming_envelope"])
+        return None
+
     async def _rebase_equity(self, gone):
         """
         صفقة أغلقها Binance بينما ظن الوكيل أنها ما زالت مفتوحة => كانت قيمة المحفظة تُحسب مرتين.
@@ -1172,10 +1348,13 @@ class Agent:
         pnl += pos.get("realized", 0.0)  # + الربح الجزئي المحقق سابقاً
         self._closed_pnl += pnl
         r = pnl / pos["risk_usd"] if pos.get("risk_usd") else 0
-        self._post_close(pos, r, reason, "real")
+        tg_ = pos.get("strategy") == "telegram"  # توصيات القناة لا تدخل في تعلّم الوكيل (لها إحصاؤها الخاص)
+        if not tg_:
+            self._post_close(pos, r, reason, "real")
         memory.save_trade(pos | {"stop": pos.get("init_stop", pos["stop"]), "exit": fill, "pnl": pnl, "r_mult": r, "exit_reason": reason,
                                  "closed": time.time(), "mode": self.mode, "shadow": 0})
-        self.learner.update(pos["strategy"], pos["regime"], r, weight=1.0)
+        if not tg_:
+            self.learner.update(pos["strategy"], pos["regime"], r, weight=1.0)
         self.risk.on_close(r)
         icon = "✅" if pnl > 0 else "🔻"
         memory.log_event(f"{icon} إغلاق {pos['symbol']} عبر {EXIT_AR.get(reason, reason)}: "
@@ -1183,7 +1362,7 @@ class Agent:
         notify.send(f"{icon} إغلاق {pos['symbol'].split('/')[0]}: {pnl:+.2f}$ ({r:+.2f}R)",
                     f"{STRATEGY_AR[pos['strategy']]} · عبر {EXIT_AR.get(reason, reason)}\nالمحفظة: ${self.equity:,.2f}",
                     tags=["white_check_mark" if pnl > 0 else "small_red_triangle_down"])
-        if r <= 0:
+        if r <= 0 and not tg_:
             memory.log_event(f"🧠 درس محفوظ: {STRATEGY_AR[pos['strategy']]} في {LABELS_AR.get(pos['regime'])} "
                              f"خسرت — سيُرفض النمط المشابه إذا تكرر", "learn")
 
@@ -1699,6 +1878,7 @@ class Agent:
                     "wallets": getattr(self.broker, "wallets", None)} if self.mode != "paper" else None,
             "precision": self.precision.summary(),
             "autopsy": self.autopsy.summary(),
+            "tg": self.tg_summary(),
             "exit_audit": self.exit_audit.summary(),
             "rotation": self.rotation.summary(),
             "why": self.why_not(),

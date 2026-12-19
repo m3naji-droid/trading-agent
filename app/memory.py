@@ -241,7 +241,7 @@ def lessons(limit=8):
     """أحدث الدروس من الصفقات الخاسرة الحقيقية."""
     with _conn() as c:
         rows = c.execute("SELECT symbol, strategy, side, regime, reasons, exit_reason, r_mult, closed FROM trades "
-                         "WHERE shadow=0 AND r_mult<0 ORDER BY closed DESC LIMIT ?", (limit,)).fetchall()
+                         "WHERE shadow=0 AND r_mult<0 AND strategy!='telegram' ORDER BY closed DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) | {"reasons": json.loads(r["reasons"] or "[]")} for r in rows]
 
 

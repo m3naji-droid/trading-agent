@@ -279,7 +279,7 @@ def _live_evidence(mode):
     with memory._conn() as c:
         rows = c.execute("SELECT strategy, COUNT(*) n, AVG(MAX(-3, MIN(6, r_mult))) a, "
                          "AVG(MAX(-3, MIN(6, r_mult)) * MAX(-3, MIN(6, r_mult))) a2 FROM trades "
-                         "WHERE closed>? AND r_mult IS NOT NULL AND market IN ('shadow','spot','futures') "
+                         "WHERE closed>? AND r_mult IS NOT NULL AND market IN ('shadow','spot','futures') AND strategy!='telegram' "
                          "GROUP BY strategy", (time.time() - 60 * 86400,)).fetchall()
     out = {}
     for r in rows:

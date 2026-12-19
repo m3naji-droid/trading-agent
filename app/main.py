@@ -255,6 +255,72 @@ async def maint(req: Request):
     raise HTTPException(400, "أمر غير معروف")
 
 
+@app.post("/api/tg")
+async def tg_ctl(req: Request):
+    """📨 ربط حساب تيليجرام واختيار قناة التوصيات وإعداداتها."""
+    auth(req)
+    b = await req.json()
+    a, tg = b.get("action"), agent.tg
+    try:
+        if a == "start":
+            api_id = str(b.get("api_id", "")).strip()
+            api_hash = str(b.get("api_hash", "")).strip()
+            phone = str(b.get("phone", "")).strip().replace(" ", "")
+            if not api_id.isdigit() or len(api_hash) < 20:
+                raise HTTPException(400, "api_id يجب أن يكون أرقاماً، و api_hash نص طويل — انسخهما من my.telegram.org")
+            if not phone.startswith("+"):
+                raise HTTPException(400, "اكتب الرقم بالصيغة الدولية مثل +9733xxxxxxx")
+            return {"ok": True, "step": await tg.login_start(api_id, api_hash, phone)}
+        if a == "code":
+            step = await tg.login_code(b.get("code", ""))
+            if step == "done":
+                memory.log_event("📨 تم ربط حساب تيليجرام")
+            return {"ok": True, "step": step}
+        if a == "password":
+            step = await tg.login_password(str(b.get("password", "")))
+            memory.log_event("📨 تم ربط حساب تيليجرام")
+            return {"ok": True, "step": step}
+        if a == "channels":
+            return {"ok": True, "channels": await tg.channels()}
+        if a == "select":
+            await tg.select(b["id"], str(b.get("title", ""))[:120])
+            memory.log_event(f"📨 قناة التوصيات: {b.get('title')}")
+            return {"ok": True}
+        if a == "settings":
+            upd = {}
+            if "enabled" in b:
+                upd["enabled"] = bool(b["enabled"])
+                if upd["enabled"]:
+                    upd["paused"] = None
+            if "risk" in b:
+                upd["risk"] = min(0.02, max(0.0025, float(b["risk"])))
+            if "max_lev" in b:
+                upd["max_lev"] = int(min(5, max(1, int(b["max_lev"]))))
+            tg.set(**upd)
+            if "enabled" in upd:
+                memory.log_event("📨 تنفيذ توصيات القناة: " + ("مُفعّل" if upd["enabled"] else "متوقف"))
+            return {"ok": True}
+        if a == "refresh":
+            await tg.load_recent()
+            return {"ok": True}
+        if a == "logout":
+            await tg.logout()
+            memory.log_event("📨 فُصل حساب تيليجرام")
+            return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        msg = str(e)
+        hints = {"PhoneCodeInvalid": "الرمز غير صحيح", "PhoneCodeExpired": "انتهت صلاحية الرمز — اطلب رمزاً جديداً",
+                 "PasswordHashInvalid": "كلمة مرور التحقق بخطوتين غير صحيحة", "ApiIdInvalid": "api_id أو api_hash غير صحيح",
+                 "PhoneNumberInvalid": "رقم الهاتف غير صحيح", "FloodWait": "طلبات كثيرة — انتظر قليلاً ثم أعد المحاولة"}
+        for k, v in hints.items():
+            if k.lower() in type(e).__name__.lower() or k.lower() in msg.lower().replace(" ", ""):
+                raise HTTPException(400, v)
+        raise HTTPException(400, msg[:200] or type(e).__name__)
+    raise HTTPException(400, "أمر غير معروف")
+
+
 @app.post("/api/keys")
 async def keys_ctl(req: Request):
     """ربط Binance من التطبيق: اختبار المفتاح ثم حفظه، أو حذفه."""

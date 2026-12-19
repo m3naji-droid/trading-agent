@@ -569,6 +569,7 @@ STRATEGY_AR = {
     "breakout_retest": "الاختراق ثم إعادة الاختبار",
     "tsmom_daily": "زخم الشهر (يومي)",
     "donchian_daily": "اختراق 20 يوماً",
+    "telegram": "📨 توصيات تيليجرام",
 }
 
 
