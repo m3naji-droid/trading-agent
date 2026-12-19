@@ -62,6 +62,21 @@ class PaperBroker:
         pos["stop"] = new_stop
         self._save()
 
+    async def add(self, pos, qty, price):
+        """إضافة كمية لصفقة مفتوحة (دفعة ثانية / تدعيم): يحدّث متوسط الدخول. يرجع سعر التنفيذ."""
+        d = 1 if pos["side"] == "long" else -1
+        fill = price * (1 + d * SLIPPAGE)
+        notional = qty * fill
+        if self.used_margin() + notional / pos["leverage"] > self.balance:
+            raise RuntimeError("هامش غير كافٍ")
+        fee = notional * fee_for(pos["market"])
+        self.balance -= fee
+        tot = pos["qty"] + qty
+        pos.update(entry=(pos["entry"] * pos["qty"] + fill * qty) / tot, qty=tot, fees=pos.get("fees", 0) + fee)
+        pos["notional"] = pos["qty"] * pos["entry"]
+        self._save()
+        return fill
+
     async def close_partial(self, pos, price, frac):
         """جني ربح جزئي: يغلق نسبة frac من الكمية. يرجع (سعر التنفيذ, الربح المحقق) أو None."""
         d = 1 if pos["side"] == "long" else -1
@@ -430,6 +445,34 @@ class LiveBroker(PaperBroker):
         self.positions[pos["id"]] = pos
         self._save()
         return pos
+
+    async def add(self, pos, qty, price):
+        """إضافة كمية لصفقة مفتوحة على المنصة، ثم إعادة وضع الوقف والهدف على الكمية الكاملة."""
+        ex, sym = self._ex(pos)
+        q = float(ex.amount_to_precision(sym, qty))
+        if q * price < self.min_cost(pos["symbol"], pos["market"]):
+            raise RuntimeError("الإضافة أقل من الحد الأدنى للمنصة")
+        side = "buy" if pos["side"] == "long" else "sell"
+        await self._cancel_stop(pos)  # في Spot الرصيد محجوز لأمر الوقف
+        await self._cancel_tp(pos)
+        try:
+            o = await ex.create_order(sym, "market", side, q)
+            fill = float(o.get("average") or o.get("price") or price)
+            got = float(o.get("filled") or q)
+            if pos["market"] == "spot":
+                got *= (1 - 0.001)
+            tot = pos["qty"] + got
+            pos.update(entry=(pos["entry"] * pos["qty"] + fill * got) / tot, qty=tot,
+                       fees=pos.get("fees", 0) + got * fill * fee_for(pos["market"]))
+            pos["notional"] = pos["qty"] * pos["entry"]
+        finally:
+            try:
+                await self._place_stop(pos)
+                await self._place_tp(pos)
+            except Exception as e:
+                log.warning(f"re-place orders after add: {e}")
+            self._save()
+        return fill
 
     async def update_stop(self, pos, new_stop):
         pos["stop"] = new_stop

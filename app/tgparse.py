@@ -19,6 +19,7 @@ TARGET_W = r"\btp\s*\d*|targets?|take\s*profit|هدف|الهدف|اهداف|أه
 STOP_W = r"\bsl\b|stop\s*loss|stoploss|\bstop\b|وقف\s*الخسار[ةه]|الوقف|وقف|ستوب|استوب"
 LEV_W = r"leverage|lev\b|رافع[ةه]|الرافع[ةه]|cross|isolated"
 CLOSE_W = r"\b(close|closed|exit|cancel+ed|cancel)\b|اغلاق|إغلاق|أغلق|اغلق|سكر|الغاء|إلغاء|الغ[ىي]|اقفل"
+DCA_W = r"تدعيم|التدعيم|ندعم|دعّم|ادعم|نعزز|عزز|تعزيز|\bdca\b|add\s*more|re-?buy|average\s*(down|in)"
 BE_W = r"break\s*even|breakeven|sl\s*(to|at)\s*entry|stop\s*(to|at)\s*entry|move\s*sl|الوقف\s*(على|عند|الى|إلى)\s*(الدخول|سعر\s*الدخول)|ستوب\s*(على|عند)\s*الدخول|حرك\s*(الوقف|الستوب)|تأمين\s*الصفق[ةه]"
 
 
@@ -57,7 +58,8 @@ def parse(text, bases):
     low = t.lower()
     sym = find_symbol(t, bases)
     out = {"symbol": sym, "side": None, "entries": [], "targets": [], "stop": None, "leverage": None,
-           "market": None, "close": False, "breakeven": bool(re.search(BE_W, low)), "stop_tf": None}
+           "market": None, "close": False, "breakeven": bool(re.search(BE_W, low)), "stop_tf": None,
+           "dca": bool(re.search(DCA_W, low))}
     # «ستوب/ اغلاق اربع ساعات اسفل X» = وقف بإغلاق شمعة، وليس أمر إغلاق صفقة
     no_stop_lines = "\n".join(x for x in low.splitlines() if not re.search(STOP_W, x))
     out["close"] = bool(re.search(CLOSE_W, no_stop_lines))

@@ -1202,7 +1202,8 @@ class Agent:
                           "partial": bool(pz.get("partial")), "soft": m.get("tg_soft"), "tf": m.get("tg_tf"),
                           "parsed": m.get("tg_parsed"), "text": m.get("tg_text"), "hits": m.get("tg_hits", 0),
                           "ladder_n": m.get("tg_ladder_n", 1) if m.get("tg_ladder") else 0,
-                          "ladder": (m.get("tg_ladder") or []) + [pz["target"]]})
+                          "ladder": (m.get("tg_ladder") or []) + [pz["target"]],
+                          "add_px": (m.get("tg_add") or {}).get("px"), "budget": m.get("tg_budget")})
         tracks = memory.kv_get("tg_tracks", []) or []
         paper = tgtrack.summary(tracks)
         tl = []
@@ -1210,6 +1211,8 @@ class Agent:
             px = self.prices.get(f"{t['sym']}/USDT")
             tl.append({k_: t.get(k_) for k_ in ("id", "ts", "sym", "side", "state", "result", "hits", "touched", "claim", "parsed", "entry")}
                       | {"n_t": len(t.get("targets") or []), "r": tgtrack.live_r(t, px) if px and t.get("entry") else t.get("r"),
+                         "w_r": tgtrack.w_live_r(t, px) if px and t.get("entry") else t.get("w_r"), "w_state": t.get("w_state"),
+                         "w_res_ar": tgtrack.W_RES_AR.get(t.get("w_result"), ""), "w_mae": t.get("w_mae"),
                          "res_ar": tgtrack.RES_AR.get(t.get("result"), "")})
         pend = [{k_: w[k_] for k_ in ("sym", "side", "pref", "t1", "stop", "created", "exp")} | {"price": self.prices.get(w["sym"])}
                 for w in memory.kv_get("tg_pending", []) or []]
@@ -1369,7 +1372,7 @@ class Agent:
         tracks = memory.kv_get("tg_tracks", []) or []
         now_ms, n, changed = time.time() * 1000, 0, False
         for tr in tracks:
-            if tr["state"] == "done" or now_ms - tr["last"] < (tgtrack.BAR + 20) * 1000 or n >= 20:
+            if not tgtrack.active(tr) or now_ms - tr["last"] < (tgtrack.BAR + 20) * 1000 or n >= 20:
                 continue
             n += 1
             try:
@@ -1386,6 +1389,17 @@ class Agent:
                     memory.log_event(f"🧪 التتبع الافتراضي: توصية {tr['sym']} انتهت — {tgtrack.RES_AR.get(tr['result'], tr['result'])} "
                                      f"({tr['hits']}/{len(tr['targets'])} أهداف، {tr['r']:+.2f}R)")
         if changed:
+            memory.kv_set("tg_tracks", tracks)
+
+    def _tg_track_event(self, msg, p, kind):
+        tracks = memory.kv_get("tg_tracks", []) or []
+        tr = next((t for t in tracks if msg.get("reply_to") and t["id"] == msg["reply_to"]), None) or \
+            next((t for t in tracks if p.get("symbol") and t["sym"] == p["symbol"]), None)
+        if not tr or not tr.get("entry"):
+            return
+        px = self.prices.get(f"{tr['sym']}/USDT")
+        if px:
+            tgtrack.channel_event(tr, kind, px, msg["ts"])
             memory.kv_set("tg_tracks", tracks)
 
     def _tg_claim(self, msg, p, claim):
@@ -1419,7 +1433,57 @@ class Agent:
                 log.warning(f"tg pending: {e}")
             await asyncio.sleep(15)
 
+    async def tg_tranche_step(self):
+        """💵 الدفعة الثانية: تُنفّذ إذا نزل السعر لسعر الدخول الثاني، وتُلغى بعد الهدف الأول أو بعد 72 ساعة."""
+        for pos in list(self.broker.positions.values()) if self.broker else []:
+            m = pos.get("meta") or {}
+            ad = m.get("tg_add")
+            if pos.get("strategy") != "telegram" or not ad:
+                continue
+            d = 1 if pos["side"] == "long" else -1
+            if pos.get("partial") or m.get("tg_hits") or time.time() > ad["exp"]:
+                m["tg_add"] = None
+                memory.log_event(f"💵 {pos['symbol']}: أُلغيت الدفعة الثانية ({'تحقق الهدف الأول' if pos.get('partial') or m.get('tg_hits') else 'انتهت 72 ساعة'}) — نكمل بالدفعة الأولى")
+                self.broker._save()
+                continue
+            try:
+                price = float((await self.spot.fetch_ticker(pos["symbol"]))["last"])
+            except Exception:
+                price = self.prices.get(pos["symbol"])
+            if not price or (price - ad["px"]) * d > 0:
+                continue
+            m["tg_add"] = None
+            await self._tg_add_qty(pos, ad["usd"] / price, price, "💵 الدفعة الثانية")
+
+    async def _tg_add_qty(self, pos, qty, price, label):
+        """يضيف كمية بشرط ألا تتجاوز الخسارة الكلية عند الوقف ميزانية المخاطرة. يرجع ملاحظة."""
+        m = pos.get("meta") or {}
+        d = 1 if pos["side"] == "long" else -1
+        per = (price - pos["stop"]) * d
+        if per <= 0:
+            return f"{label}: السعر عند الوقف أو تحته — لا إضافة"
+        budget = float(m.get("tg_budget") or pos["risk_usd"])
+        cur = max(0.0, pos["qty"] * (pos["entry"] - pos["stop"]) * d)
+        allowed = max(0.0, budget * 1.02 - cur) / per
+        q = min(qty, allowed)
+        if q * price < self._min_cost(pos["symbol"], pos["market"]):
+            note = f"{label}: ميزانية المخاطرة ({budget:.2f}$) مستهلكة — لا إضافة"
+            memory.log_event(f"{pos['symbol']}: {note}")
+            return note
+        try:
+            fill = await self.broker.add(pos, q, price)
+        except Exception as e:
+            note = f"{label}: فشلت الإضافة على Binance ({str(e)[:120]})"
+            memory.log_event(f"⚠️ {pos['symbol']}: {note}", "warn")
+            return note
+        pos["risk_usd"] = max(pos["risk_usd"], pos["qty"] * (pos["entry"] - pos["init_stop"]) * d)
+        note = f"{label}: أُضيف {q * fill:.2f}$ عند {fill:.6g} · متوسط الدخول الآن {pos['entry']:.6g} · أقصى خسارة عند الوقف {pos['risk_usd']:.2f}$"
+        memory.log_event(f"{pos['symbol']}: {note}", "trade")
+        notify.send(f"{label} {pos['symbol'].split('/')[0]}", note, tags=["heavy_plus_sign"])
+        return note
+
     async def tg_pending_step(self):
+        await self.tg_tranche_step()
         pend = memory.kv_get("tg_pending", []) or []
         if not pend:
             return
@@ -1513,6 +1577,19 @@ class Agent:
         claim = None if sig_like else tgtrack.parse_claim(msg["text"])
         claim_note = self._tg_claim(msg, p, claim) if claim is not None else None
         if (p["close"] or p["breakeven"]) and not sig_like:
+            self._tg_track_event(msg, p, "close" if p["close"] else "be")
+        if p.get("dca") and not sig_like and not p["close"]:
+            pos = self._tg_find(msg, p)
+            if not pos:
+                return msg.update(status="info", note="أمر تدعيم لكن لا توجد صفقة مفتوحة من القناة تخصه")
+            if not self.tg.cfg.get("enabled"):
+                return msg.update(status="info", note="أمر تدعيم — التنفيذ متوقف")
+            m = pos.get("meta") or {}
+            m["tg_add"] = None  # التدعيم يستخدم نفس ميزانية الدفعة الثانية
+            price = await self._tg_price(pos["symbol"]) or pos["entry"]
+            note = await self._tg_add_qty(pos, 0.5 * float(m.get("tg_init_usd") or pos["notional"]) / price, price, "➕ تدعيم")
+            return msg.update(status="done" if "أُضيف" in note else "skip", note=note)
+        if (p["close"] or p["breakeven"]) and not sig_like:
             pos = self._tg_find(msg, p)
             if not pos:
                 return msg.update(status="info", note=claim_note or "أمر متابعة لكن لا توجد صفقة مفتوحة من القناة تخصه")
@@ -1604,22 +1681,6 @@ class Agent:
         spot_only = (not has_futures(self.fut, sym)) or self.futures_empty() or meme or p.get("market") == "spot"
         if spot_only and side == "short":
             return "البيع على المكشوف يحتاج عقود (غير متاحة لهذه العملة/الحساب)"
-        # ⏳ الشراء من أسفل منطقة الدخول: ننتظر السعر بدل الشراء الفوري بسعر السوق
-        if allow_wait and len(p["entries"]) >= 2:
-            lo, hi = min(p["entries"]), max(p["entries"])
-            pref = lo + 0.35 * (hi - lo) if d == 1 else hi - 0.35 * (hi - lo)
-            if (price - pref) * d > price * 0.001:
-                pend = memory.kv_get("tg_pending", []) or []
-                pend.append({"id": msg["id"], "msg": {k_: msg.get(k_) for k_ in ("id", "ts", "text", "reply_to")},
-                             "p": dict(p, entries=[x * k for x in p["entries"]], targets=[x * k for x in p["targets"]],
-                                       stop=(soft if soft else stop) * k),
-                             "sym": sym, "side": side, "pref": pref, "t1": tgts[0] if tgts else price + d * 2 * dist,
-                             "stop": soft if soft else stop, "created": time.time(), "exp": time.time() + self.TG_WAIT_H * 3600})
-                memory.kv_set("tg_pending", pend)
-                msg.update(status="wait", note=f"⏳ أمر انتظار: يدخل عند {pref:.6g} (الجزء {'الأسفل' if d == 1 else 'الأعلى'} من منطقة الدخول) "
-                                               f"بدل {price:.6g} الآن — حتى {self.TG_WAIT_H} ساعة")
-                memory.log_event(f"⏳ {sym}: {msg['note']}")
-                return None
         if p["entries"]:
             lo, hi = min(p["entries"]), max(p["entries"])
             if (d == 1 and price > hi * (1 + self.TG_ZONE_TOL)) or (d == -1 and price < lo * (1 - self.TG_ZONE_TOL)):
@@ -1627,9 +1688,31 @@ class Agent:
         target = tgts[-1] if tgts else price + d * 2 * dist
         market = "spot" if spot_only else "futures"
         lev = 1 if market == "spot" else max(1, min(int(p.get("leverage") or 3), int(self.tg.cfg.get("max_lev") or 5), 5))
+        lev_note = ""
+        if market == "futures":  # 🛡️ سعر التصفية (Isolated) يجب أن يبقى أبعد بكثير من الوقف
+            safe = max(1, int(1 / (1.5 * dist / price + 0.01)))
+            if safe < lev:
+                lev_note = f" · الرافعة خُفّضت من {lev}x إلى {safe}x حتى لا تأتي التصفية قبل الوقف"
+                lev = safe
         risk_pct = min(0.02, max(0.002, float(self.tg.cfg.get("risk") or 0.01)))
         risk_usd = self.equity * risk_pct
-        qty = risk_usd / dist
+        budget = risk_usd
+        # 💵 الدخول على دفعتين: نصف المبلغ الآن، والنصف الثاني عند سعر الدخول الثاني (إن نزل إليه)
+        e2 = None
+        if self.tg.cfg.get("limit_entry", True) and len(p["entries"]) >= 2:
+            cand = min(p["entries"]) if d == 1 else max(p["entries"])
+            if (price - cand) * d > price * 0.003 and (cand - stop) * d > cand * 0.002:
+                e2 = cand
+        if e2:
+            unit = dist / price + (e2 - stop) * d / e2  # خسارة كل دولار من الدفعتين معاً عند الوقف
+            n_usd = risk_usd / unit
+            if n_usd < self._min_cost(sym, market):
+                e2 = None  # المبلغ صغير على التقسيم: دفعة واحدة
+            else:
+                qty = n_usd / price
+                risk_usd = qty * dist
+        if not e2:
+            qty = risk_usd / dist
         notional = qty * price
         free = self.equity - sum(x["notional"] / x["leverage"] for x in self.broker.positions.values())
         cap = free * (0.95 if market == "spot" else 0.9 * lev)
@@ -1637,9 +1720,11 @@ class Agent:
         share = float(self.tg.cfg.get("max_share") or 0.6)
         tg_used = sum(x["notional"] / x["leverage"] for x in self.broker.positions.values() if x.get("strategy") == "telegram")
         cap = min(cap, max(0.0, self.equity * share - tg_used) * lev)
+        if e2:
+            cap /= 2  # نحجز مكان الدفعة الثانية
         if notional > cap:
             f_ = cap / notional
-            qty, notional, risk_usd = qty * f_, cap, risk_usd * f_
+            qty, notional, risk_usd, budget = qty * f_, cap, risk_usd * f_, budget * f_
         if notional < 6:
             return f"🚦 حصة القناة من الرصيد ({share:.0%}) أو الرصيد المتاح لا يكفي لصفقة جديدة"
         sz = {"qty": qty, "notional": notional, "leverage": lev, "risk_usd": risk_usd, "margin": notional / lev,
@@ -1668,6 +1753,8 @@ class Agent:
                "genome": genome, "council": None, "meme": meme,
                "meta": {"tg_msg": msg["id"], "tg_targets": tgts, "tg_soft": soft, "tg_tf": p.get("stop_tf"),
                         "tg_ladder": ladder, "tg_ladder_n": len(ladder) + 1, "tg_ladder_i": 0, "tg_hits": 0,
+                        "tg_budget": budget, "tg_init_usd": sz["notional"],
+                        "tg_add": {"px": e2, "usd": sz["notional"], "exp": time.time() + 72 * 3600} if e2 else None,
                         "tg_text": (msg.get("text") or "")[:600], "tg_parsed": tgparse.describe(p), "tg_ch": ch}}
         try:
             pos = await self.broker.open(pos, price)
@@ -1675,7 +1762,8 @@ class Agent:
             return f"فشل الفتح على Binance: {str(e)[:150]}"
         self._tg_count_exec()
         side_ar = "شراء" if side == "long" else "بيع"
-        lad = f" · جني متدرج على {len(ladder) + 1} أهداف" if ladder else ""
+        lad = (f" · جني متدرج على {len(ladder) + 1} أهداف" if ladder else "") + \
+              (f" · الدفعة الثانية عند {e2:.6g}" if e2 else "") + lev_note
         msg.update(status="done", note=f"نُفّذت: {side_ar} {sym} ({market} x{pos['leverage']}) · مخاطرة {pos['risk_usd']:.2f}${lad}")
         sl_txt = f"وقف بإغلاق شمعة {tgparse.TF_AR.get(p['stop_tf'])} {soft:.6g} (وقف طوارئ على المنصة {stop:.6g})" if soft else f"وقف {stop:.6g}"
         memory.log_event(f"📨 فتح {side_ar} {sym} ({market} x{pos['leverage']}) من توصية «{ch}» | دخول {pos['entry']:.6g} "

@@ -80,6 +80,8 @@ def _open(tr, price, ts):
     tr.update(state="open", entry=price, risk=risk, cur_stop=tr["stop"], opened=ts, best=price)
     if tr["tf"]:  # وقف طوارئ كما في التنفيذ الحقيقي
         tr["hard"] = tr["stop"] - d * max(0.35 * risk, price * 0.01)
+    # 📢 «طريقتهم»: بلا وقف، جني عند كل هدف، الخروج فقط حين تعلن القناة (أو وقف على الدخول إذا أعلنته)
+    tr.update(w_state="open", w_rem=1.0, w_realized=0.0, w_hits=0, w_stop=None, w_mae=0.0, w_r=None, w_result=None)
 
 
 def _finish(tr, px, ts, result):
@@ -88,15 +90,53 @@ def _finish(tr, px, ts, result):
     tr.update(state="done", result=result, exit=px, closed=ts, rem=0.0)
 
 
+def _w_finish(tr, px, ts, result):
+    d = 1 if tr["side"] == "long" else -1
+    tr["w_r"] = tr["w_realized"] + tr["w_rem"] * (px - tr["entry"]) * d / tr["risk"]
+    tr.update(w_state="done", w_result=result, w_rem=0.0, w_closed=ts)
+
+
+def channel_event(tr, kind, price, ts):
+    """رسالة متابعة من القناة: close = خروج «طريقتهم» بالسعر الحالي، be = وقفهم على الدخول."""
+    if tr.get("w_state") != "open" or not tr.get("entry"):
+        return
+    if kind == "close":
+        _w_finish(tr, price, ts, "channel_close")
+    elif kind == "be":
+        tr["w_stop"] = tr["entry"]
+
+
+def _w_step(tr, h, l, cl, t):
+    d = 1 if tr["side"] == "long" else -1
+    n = len(tr["targets"])
+    fav, adv = (h, l) if d == 1 else (l, h)
+    tr["w_mae"] = min(tr["w_mae"], (adv - tr["entry"]) * d / tr["risk"])  # أعمق تراجع بوحدة R
+    if tr["w_stop"] is not None and (adv - tr["w_stop"]) * d <= 0:
+        _w_finish(tr, tr["w_stop"], t, "be")
+        return
+    while tr["w_hits"] < n and (fav - tr["targets"][tr["w_hits"]]) * d >= 0:
+        tr["w_realized"] += (tr["targets"][tr["w_hits"]] - tr["entry"]) * d / tr["risk"] / n
+        tr["w_rem"] -= 1 / n
+        tr["w_hits"] += 1
+    if tr["w_hits"] >= n:
+        tr["w_rem"] = 0.0
+        _w_finish(tr, tr["targets"][-1], t, "tp_all")
+    elif t - (tr["opened"] or tr["ts"]) > LIFE_MAX:
+        _w_finish(tr, cl, t, "holding")  # بعد 14 يوماً: تُقيّم بالسعر الحالي (ما زلت عالقاً فيها)
+
+
+def active(tr):
+    return tr["state"] != "done" or tr.get("w_state") == "open"
+
+
 def step(tr, candles, now=None):
-    """candles: [[ts_ms, o, h, l, c, v], ...] شموع 5د مغلقة بالترتيب. يحدّث التتبع ويرجعه."""
-    now = now or time.time()
+    """candles: [[ts_ms, o, h, l, c, v], ...] شموع 5د مغلقة بالترتيب. يحدّث التتبع (طريقتنا + طريقتهم)."""
     d = 1 if tr["side"] == "long" else -1
     n = len(tr["targets"])
     tfs = TF_SEC.get(tr["tf"]) if tr["tf"] else None
     for c in candles:
         ts_ms, o, h, l, cl = c[0], float(c[1]), float(c[2]), float(c[3]), float(c[4])
-        if ts_ms <= tr["last"] - BAR * 1000 or tr["state"] == "done":
+        if ts_ms <= tr["last"] - BAR * 1000 or not active(tr):
             continue
         t = ts_ms / 1000
         if t + BAR <= tr["ts"]:
@@ -110,8 +150,7 @@ def step(tr, candles, now=None):
             if (fav - tr["targets"][0]) * d >= 0 and ((adv - hi) * d > 0 if d == 1 else (adv - lo) * d > 0):
                 tr.update(state="done", result="missed", closed=t)  # انطلق للهدف دون أن يلمس منطقة الدخول
                 break
-            touch = (l <= hi) if d == 1 else (h >= lo)
-            if touch:
+            if (l <= hi) if d == 1 else (h >= lo):
                 _open(tr, min(hi, o) if d == 1 else max(lo, o), t)
                 if tr["state"] != "open":
                     break
@@ -120,22 +159,26 @@ def step(tr, candles, now=None):
                 break
             else:
                 continue
-        # ---- مفتوحة
+        if tr.get("w_state") == "open":
+            _w_step(tr, h, l, cl, t)
+        if tr["state"] != "open":
+            continue
+        # ---- طريقتنا (بوقف)
         tr["best"] = max(tr["best"], h) if d == 1 else min(tr["best"], l)
         if tr["hits"] == 0:
             if tfs:
                 if (adv - tr["hard"]) * d <= 0:
                     _finish(tr, tr["hard"], t, "stopped")
-                    break
+                    continue
                 if int(t + BAR) % tfs == 0 and (cl - tr["stop"]) * d < 0:
                     _finish(tr, cl, t, "stopped")
-                    break
+                    continue
             elif (adv - tr["cur_stop"]) * d <= 0:
                 _finish(tr, tr["cur_stop"], t, "stopped")
-                break
+                continue
         elif (adv - tr["cur_stop"]) * d <= 0:
             _finish(tr, tr["cur_stop"], t, "be" if tr["hits"] == 1 else "trail")
-            break
+            continue
         while tr["hits"] < n and (fav - tr["targets"][tr["hits"]]) * d >= 0:
             tgt = tr["targets"][tr["hits"]]
             tr["realized"] += (tgt - tr["entry"]) * d / tr["risk"] / n
@@ -145,11 +188,16 @@ def step(tr, candles, now=None):
         if tr["hits"] >= n:
             tr["rem"] = 0.0
             _finish(tr, tr["targets"][-1], t, "tp_all")
-            break
-        if t - (tr["opened"] or tr["ts"]) > LIFE_MAX:
+        elif t - (tr["opened"] or tr["ts"]) > LIFE_MAX:
             _finish(tr, cl, t, "expired")
-            break
     return tr
+
+
+def w_live_r(tr, price):
+    if tr.get("w_state") != "open":
+        return tr.get("w_r")
+    d = 1 if tr["side"] == "long" else -1
+    return tr["w_realized"] + tr["w_rem"] * (price - tr["entry"]) * d / tr["risk"]
 
 
 def live_r(tr, price):
@@ -157,6 +205,22 @@ def live_r(tr, price):
         return tr["r"]
     d = 1 if tr["side"] == "long" else -1
     return tr["realized"] + tr["rem"] * (price - tr["entry"]) * d / tr["risk"]
+
+
+W_RES_AR = {"tp_all": "كل الأهداف", "channel_close": "أغلقتها القناة", "be": "وقفهم على الدخول", "holding": "ما زالت عالقة بعد 14 يوماً"}
+
+
+def _their(entered):
+    w = [t for t in entered if t.get("w_state") == "done" and t.get("w_r") is not None]
+    o = [t for t in entered if t.get("w_state") == "done" and t.get("w_r") is not None and t.get("state") == "done" and t.get("r") is not None]
+    rs = [t["w_r"] for t in w]
+    n = len(rs)
+    return {"closed": n, "open": sum(1 for t in entered if t.get("w_state") == "open"),
+            "wins": sum(1 for x in rs if x > 0), "avg_r": sum(rs) / n if n else 0.0, "sum_r": sum(rs),
+            "worst_mae": min((t.get("w_mae", 0) for t in entered if "w_mae" in t), default=0.0),
+            "holding": sum(1 for t in w if t.get("w_result") == "holding"),
+            # مقارنة عادلة على نفس التوصيات التي انتهت بالطريقتين
+            "both_n": len(o), "ours_sum": sum(t["r"] for t in o), "theirs_sum": sum(t["w_r"] for t in o)}
 
 
 RES_AR = {"tp_all": "حقق كل الأهداف", "stopped": "ضرب الوقف", "be": "خرج على الدخول بعد الهدف الأول",
@@ -193,4 +257,5 @@ def summary(tracks):
             "claims": len(claims), "claims_true": len(true_c), "claims_false": len(false_c),
             "false_list": [{"id": t["id"], "sym": t["sym"], "claim": t["claim"], "hits": t["hits"]} for t in false_c[:10]],
             "silent_losses": len(silent),
+            "their": _their(entered),
             "stop_announced": sum(1 for t in tracks if t.get("claim") == -1)}
