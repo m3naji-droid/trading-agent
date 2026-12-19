@@ -38,6 +38,19 @@ def _save(d):
     os.replace(tmp, PATH)
 
 
+def kb(rows):
+    """أزرار ثابتة أسفل المحادثة (مكان لوحة المفاتيح)."""
+    return {"keyboard": [[{"text": t} for t in r] for r in rows], "resize_keyboard": True, "is_persistent": True}
+
+
+MAIN = kb([["📊 الحالة", "📂 الصفقات"],
+           ["📨 التقرير", "☀️ الملخص"],
+           ["⏸️ إيقاف", "▶️ تشغيل"],
+           ["📨⏸️ إيقاف القناة", "📨▶️ تشغيل القناة"],
+           ["🎯 المخاطرة", "🛑 أغلق الكل"],
+           ["❓ مساعدة"]])
+
+
 class Bot:
     def __init__(self):
         self.cfg = _load()
@@ -102,16 +115,27 @@ class Bot:
         except Exception as e:
             log.warning(f"tg bot send: {e}")
 
-    async def send(self, text, chat_id=None):
+    async def send(self, text, chat_id=None, markup=None):
         cid = chat_id or self.cfg.get("chat_id")
         if not cid:
             return
-        for i in range(0, len(text), 3900):
-            await self.call("sendMessage", {"chat_id": cid, "text": text[i:i + 3900], "disable_web_page_preview": True})
+        parts = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
+        for j, part in enumerate(parts):
+            prm = {"chat_id": cid, "text": part, "disable_web_page_preview": True}
+            if markup and j == len(parts) - 1:
+                prm["reply_markup"] = markup
+            await self.call("sendMessage", prm)
 
     # ------------------------------------------------------------- الاستقبال
     async def loop(self):
         await asyncio.sleep(15)
+        if self.bound and not self.cfg.get("kb_v1"):  # مرة واحدة بعد التحديث: إظهار الأزرار
+            try:
+                await self.send("✨ أُضيفت أزرار جاهزة بالأسفل 👇 — اضغطها بدل الكتابة.", markup=MAIN)
+                self.cfg["kb_v1"] = True
+                _save(self.cfg)
+            except Exception as e:
+                log.warning(f"kb announce: {e}")
         while True:
             if not self.cfg.get("token"):
                 await asyncio.sleep(20)
@@ -142,7 +166,7 @@ class Bot:
                 self.cfg["code"] = None
                 _save(self.cfg)
                 await self.send("✅ تم الربط! هذه المحادثة الآن خاصة بك وحدك.\n"
-                                "ستصلك هنا إشعارات الوكيل وملخص الصباح وتقرير الجمعة.\n\nاكتب «مساعدة» لقائمة الأوامر.")
+                                "ستصلك هنا إشعارات الوكيل وملخص الصباح وتقرير الجمعة.\n\nاستخدم الأزرار بالأسفل 👇", markup=MAIN)
             else:
                 await self.send("🔒 أرسل رمز الربط المكون من 6 أرقام الظاهر في لوحة التحكم (الإعدادات ← بوت تيليجرام).", cid)
             return
@@ -153,8 +177,11 @@ class Bot:
         except Exception as e:
             log.exception("bot command")
             reply = f"⚠️ حدث خطأ أثناء تنفيذ الأمر: {str(e)[:150]}"
+        markup = MAIN
+        if isinstance(reply, tuple):
+            reply, markup = reply
         if reply:
-            await self.send(reply)
+            await self.send(reply, markup=markup)
 
 
 BOT = Bot()

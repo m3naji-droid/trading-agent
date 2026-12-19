@@ -1189,6 +1189,8 @@ class Agent:
 
     @staticmethod
     def _norm(t):
+        import re as _re
+        t = _re.sub(r"[^\w\s.%٫]", " ", t)  # الأزرار فيها رموز تعبيرية: نحذفها
         t = t.strip().lstrip("/").lower()
         for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي"), ("ـ", "")):
             t = t.replace(a, b)
@@ -1203,12 +1205,19 @@ class Agent:
             self._bot_confirm = None
             return await self._bot_exec(cf)
         self._bot_confirm = None
+        if t in ("الغاء", "رجوع", "القائمه", "cancel", "back", "menu"):
+            return "القائمة الرئيسية 👇"
         if t in ("مساعده", "help", "start", "الاوامر", "اوامر"):
-            return self.HELP
+            return self.HELP + "\n\n👇 أو اضغط الأزرار بالأسفل"
         if t in ("الحاله", "حاله", "status", "الرصيد", "رصيد"):
             return self.bot_status()
         if t in ("الصفقات", "صفقات", "positions"):
-            return self.bot_positions()
+            txt = self.bot_positions()
+            bases = [x["symbol"].split("/")[0] for x in self.broker.positions.values()]
+            if not bases:
+                return txt
+            rows = [[f"🔒 أغلق {b}" for b in bases[i:i + 2]] for i in range(0, len(bases), 2)]
+            return txt + "\n\n👇 لإغلاق صفقة اضغط زرها", tgbot.kb(rows + [["🔙 القائمة"]])
         if t in ("ايقاف", "stop", "توقف", "اوقف"):
             self.risk.freeze("⏸️ إيقاف من بوت تيليجرام", manual=True)
             memory.log_event("⏸️ إيقاف كل الصفقات الجديدة من بوت تيليجرام", "warn")
@@ -1230,6 +1239,10 @@ class Agent:
             self.tg.set(enabled=True, paused=None, since=time.time())
             memory.log_event("📨 تنفيذ توصيات القناة: مُفعّل (من البوت)")
             return "📨 تم تشغيل تنفيذ توصيات القناة من الآن."
+        if t in ("المخاطره", "مخاطره"):
+            cur = float(self.tg.cfg.get("risk") or 0.01) * 100
+            return (f"🎯 مخاطرة كل توصية الآن {cur:g}% — اختر:",
+                    tgbot.kb([["🎯 المخاطرة 0.5", "🎯 المخاطرة 1", "🎯 المخاطرة 2"], ["🔙 القائمة"]]))
         if t.startswith("المخاطره") or t.startswith("مخاطره"):
             try:
                 v = float(t.split()[-1].replace("%", "").replace("٫", "."))
@@ -1248,9 +1261,9 @@ class Agent:
             if not n:
                 return "لا توجد صفقات مفتوحة."
             self._bot_confirm = {"act": "close_all", "exp": time.time() + 60}
-            return f"⚠️ سيُغلق {n} صفقات بسعر السوق الآن.\nاكتب «تأكيد» خلال دقيقة."
+            return (f"⚠️ سيُغلق {n} صفقات بسعر السوق الآن.\nاضغط «تأكيد» خلال دقيقة.", self.CONFIRM_KB)
         if t.startswith("اغلق ") or t.startswith("اقفل ") or t.startswith("close "):
-            base = text.strip().split()[-1].upper().replace("/USDT", "").replace("USDT", "")
+            base = t.split()[-1].upper().replace("/USDT", "").replace("USDT", "")
             pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
             if not pos:
                 return f"لا توجد صفقة مفتوحة على {base}."
@@ -1258,8 +1271,10 @@ class Agent:
             d = 1 if pos["side"] == "long" else -1
             up = (px - pos["entry"]) * pos["qty"] * d + pos.get("realized", 0.0)
             self._bot_confirm = {"act": "close", "id": pos["id"], "exp": time.time() + 60}
-            return f"⚠️ إغلاق {base} الآن ({up:+.2f}$)؟\nاكتب «تأكيد» خلال دقيقة."
+            return (f"⚠️ إغلاق {base} الآن ({up:+.2f}$)؟\nاضغط «تأكيد» خلال دقيقة.", self.CONFIRM_KB)
         return "لم أفهم 🤔 — اكتب «مساعدة» لقائمة الأوامر."
+
+    CONFIRM_KB = {"keyboard": [[{"text": "✅ تأكيد"}, {"text": "❌ إلغاء"}]], "resize_keyboard": True, "is_persistent": True}
 
     async def _bot_exec(self, cf):
         if cf["act"] == "close_all":
