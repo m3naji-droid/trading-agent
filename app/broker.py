@@ -62,6 +62,9 @@ class PaperBroker:
         pos["stop"] = new_stop
         self._save()
 
+    async def funding_since(self, pos):
+        return 0.0  # المحاكاة لا تحسب التمويل
+
     async def add(self, pos, qty, price):
         """إضافة كمية لصفقة مفتوحة (دفعة ثانية / تدعيم): يحدّث متوسط الدخول. يرجع سعر التنفيذ."""
         d = 1 if pos["side"] == "long" else -1
@@ -445,6 +448,24 @@ class LiveBroker(PaperBroker):
         self.positions[pos["id"]] = pos
         self._save()
         return pos
+
+    async def funding_since(self, pos):
+        """💸 رسوم التمويل الفعلية (كل 8 ساعات) منذ فتح صفقة العقود: موجب = استلمنا، سالب = دفعنا."""
+        if pos["market"] != "futures":
+            return 0.0
+        ex, sym = self.fut, fut_symbol(pos["symbol"])
+        since = int(pos["opened"] * 1000) - 1000
+        try:
+            rows = await ex.fetch_funding_history(sym, since=since, limit=500)
+            return float(sum(float(r.get("amount") or 0) for r in rows))
+        except Exception as e1:
+            try:
+                rows = await self._fapi(ex, "GET", "income", {"symbol": ex.market(sym)["id"], "incomeType": "FUNDING_FEE",
+                                                             "startTime": since, "limit": 1000})
+                return float(sum(float(r.get("income") or 0) for r in rows))
+            except Exception as e2:
+                log.warning(f"funding {sym}: {e1} / {e2}")
+                return 0.0
 
     async def add(self, pos, qty, price):
         """إضافة كمية لصفقة مفتوحة على المنصة، ثم إعادة وضع الوقف والهدف على الكمية الكاملة."""

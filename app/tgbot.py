@@ -48,6 +48,7 @@ MAIN = kb([["📊 الحالة", "📂 الصفقات"],
            ["⏸️ إيقاف", "▶️ تشغيل"],
            ["📨⏸️ إيقاف القناة", "📨▶️ تشغيل القناة"],
            ["🎯 المخاطرة", "🛑 أغلق الكل"],
+           ["🧾 التدقيق", "💾 نسخة احتياطية"],
            ["❓ مساعدة"]])
 
 
@@ -126,13 +127,37 @@ class Bot:
                 prm["reply_markup"] = markup
             await self.call("sendMessage", prm)
 
+    def _send_file_sync(self, path, caption):
+        import uuid
+        bnd = uuid.uuid4().hex
+        name = os.path.basename(path)
+        with open(path, "rb") as f:
+            data = f.read()
+        parts = []
+        for k, v in (("chat_id", str(self.cfg["chat_id"])), ("caption", caption[:1000])):
+            parts.append(f"--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+        parts.append(f"--{bnd}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{name}\"\r\n"
+                     "Content-Type: application/octet-stream\r\n\r\n".encode() + data + b"\r\n")
+        parts.append(f"--{bnd}--\r\n".encode())
+        req = urllib.request.Request(API.format(self.cfg["token"], "sendDocument"), data=b"".join(parts),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={bnd}"}, method="POST")
+        with urllib.request.urlopen(req, timeout=180) as r:
+            j = json.loads(r.read().decode())
+        if not j.get("ok"):
+            raise RuntimeError(j.get("description") or "فشل رفع الملف")
+
+    async def send_file(self, path, caption=""):
+        if not self.bound:
+            raise RuntimeError("البوت غير مربوط")
+        await asyncio.to_thread(self._send_file_sync, path, caption)
+
     # ------------------------------------------------------------- الاستقبال
     async def loop(self):
         await asyncio.sleep(15)
-        if self.bound and not self.cfg.get("kb_v1"):  # مرة واحدة بعد التحديث: إظهار الأزرار
+        if self.bound and not self.cfg.get("kb_v2"):  # مرة واحدة بعد التحديث: إظهار الأزرار
             try:
-                await self.send("✨ أُضيفت أزرار جاهزة بالأسفل 👇 — اضغطها بدل الكتابة.", markup=MAIN)
-                self.cfg["kb_v1"] = True
+                await self.send("✨ أزرار جديدة بالأسفل 👇: 🧾 التدقيق و💾 نسخة احتياطية.", markup=MAIN)
+                self.cfg["kb_v1"] = self.cfg["kb_v2"] = True
                 _save(self.cfg)
             except Exception as e:
                 log.warning(f"kb announce: {e}")

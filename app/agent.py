@@ -6,6 +6,7 @@ import asyncio
 import collections
 import gc
 import json
+import os
 import logging
 import time
 from types import SimpleNamespace
@@ -203,6 +204,7 @@ class Agent:
         tgbot.BOT.handler = self.bot_command
         asyncio.create_task(tgbot.BOT.loop())
         asyncio.create_task(self.bot_sched_loop())
+        asyncio.create_task(self.ops_loop())
         asyncio.create_task(self.loop())
 
     async def loop(self):
@@ -689,7 +691,7 @@ class Agent:
         market, sz = self._fit_min_notional(sym, market, sig, sz, price, meme)
         if not sz:
             return
-        cost_r = 2 * (fee_for(market) + settings.slippage) * price / dist if dist else 1.0
+        cost_r = 2 * (fee_for(market) + settings.slippage + self.hidden_cost()) * price / dist if dist else 1.0
         if cost_r > settings.max_cost_r and self.precision.filter_on("cost"):  # 💸 الوقف قريب جداً: العمولة وحدها تأكل جزءاً كبيراً من المخاطرة
             self._block("cost")
             self._throttled(f"cost_{sym}", 3600, f"💸 تجاوز {sym}: التكاليف {cost_r:.0%} من المخاطرة ({market}) — أكثر من المسموح")
@@ -1064,6 +1066,7 @@ class Agent:
                 try:
                     fill, pnl = await self.broker.force_close(pos, price)
                     memory.log_event(f"🛡️ أُغلقت {pos['symbol']} بالإغلاق القسري بعد فشل الإغلاق العادي", "warn")
+                    pnl += await self._funding(pos)
                     self._on_closed(pos, fill, pnl, pos.pop("_closed_by", None) or reason)
                     return
                 except Exception as e2:
@@ -1072,9 +1075,23 @@ class Agent:
                         notify.send("⚠️ تعذّر إغلاق صفقة", f"{pos['symbol']}: الوكيل يحاول ولم ينجح ({str(e2)[:80]}). "
                                     "إن استمر، أغلقها يدوياً من Binance.", tags=["warning"], priority=5)
             return
+        pnl += await self._funding(pos)
         self._on_closed(pos, fill, pnl, pos.pop("_closed_by", None) or reason)
         if pos.get("_reconciled"):
             await self._rebase_equity([pos])
+
+    async def _funding(self, pos):
+        """💸 رسوم التمويل تدخل في نتيجة الصفقة => كل التعلّم (الدراسة الحية، الحكم الذكي، التشريح، تقرير القناة) يرى التكلفة الحقيقية."""
+        if pos.get("market") != "futures" or not hasattr(self.broker, "funding_since"):
+            return 0.0
+        try:
+            f = await self.broker.funding_since(pos)
+        except Exception:
+            f = 0.0
+        pos["funding"] = f
+        if abs(f) >= 0.01:
+            memory.log_event(f"💸 {pos['symbol']}: رسوم التمويل خلال الصفقة {f:+.2f}$ — أُضيفت لنتيجتها")
+        return f
 
     async def protect(self):
         """
@@ -1174,6 +1191,148 @@ class Agent:
         self._eq_prev, self._agent_prev = self.equity, agent
 
 
+
+    # ================================================================ 💾 النسخة الاحتياطية + 🧾 التدقيق
+    def hidden_cost(self):
+        """تكلفة خفية تعلّمها الوكيل من التدقيق (نسبة من قيمة الصفقة لكل اتجاه): تجعل فلتر التكاليف أشد."""
+        return float(memory.kv_get(f"hidden_cost_{self.mode}", 0.0) or 0.0)
+
+    async def ops_loop(self):
+        """كل ساعة: نسخة احتياطية ليلية (3:00) + لقطة تدقيق يومية + تقرير التدقيق كل جمعة."""
+        await asyncio.sleep(90)
+        while True:
+            try:
+                loc = datetime.now(performance.LOCAL_TZ)
+                day = loc.strftime("%Y-%m-%d")
+                if loc.hour >= 3 and memory.kv_get("backup_day") != day and tgbot.BOT.bound:
+                    memory.kv_set("backup_day", day)
+                    await self.send_backup()
+                if self.mode != "paper" and memory.kv_get(f"audit_day_{self.mode}") != day:
+                    memory.kv_set(f"audit_day_{self.mode}", day)
+                    self.audit_snapshot()
+                wk = loc.strftime("%G-W%V")
+                if loc.weekday() == 4 and loc.hour >= 9 and memory.kv_get(f"audit_week_{self.mode}") != wk and self.mode != "paper":
+                    memory.kv_set(f"audit_week_{self.mode}", wk)
+                    a = self.run_audit(7)
+                    if a and tgbot.BOT.bound:
+                        await tgbot.BOT.send(self.audit_text(a))
+            except Exception as e:
+                log.warning(f"ops loop: {e}")
+            await asyncio.sleep(3600)
+
+    async def send_backup(self):
+        """💾 نسخة من ذاكرة الوكيل كلها تُرسل لمحادثتك في البوت. بلا أي مفاتيح أو كلمات مرور."""
+        import gzip
+        import sqlite3
+        tmp = os.path.join(settings.data_dir, "backup_tmp.db")
+        gz = os.path.join(settings.data_dir, f"agent-backup-{datetime.now(performance.LOCAL_TZ):%Y-%m-%d}.db.gz")
+        try:
+            for f in (tmp, gz):
+                if os.path.exists(f):
+                    os.remove(f)
+
+            def build():
+                src = sqlite3.connect(memory.DB)
+                src.execute(f"VACUUM INTO '{tmp}'")
+                src.close()
+                c = sqlite3.connect(tmp)
+                c.execute("DELETE FROM kv WHERE k LIKE '%key%' OR k LIKE '%token%' OR k LIKE '%secret%' "
+                          "OR k LIKE '%session%' OR k LIKE '%pass%'")
+                c.commit()
+                c.execute("VACUUM")
+                c.close()
+                with open(tmp, "rb") as fi, gzip.open(gz, "wb", compresslevel=6) as fo:
+                    while True:
+                        b = fi.read(1 << 20)
+                        if not b:
+                            break
+                        fo.write(b)
+                return os.path.getsize(gz)
+
+            size = await asyncio.to_thread(build)
+            if size > 45 * 1024 * 1024:
+                raise RuntimeError(f"الملف كبير جداً لتيليجرام ({size / 1e6:.0f}MB)")
+            n_tr = len(memory.recent_trades(100000))
+            cap = (f"💾 نسخة احتياطية — {datetime.now(performance.LOCAL_TZ):%Y-%m-%d}\n"
+                   f"فيها كل ما تعلّمه الوكيل: الدراسة، الإعدادات، سجل الصفقات ({n_tr})، نتائج القناة.\n"
+                   "🔒 لا تحتوي أي مفاتيح أو كلمات مرور. احتفظ بها هنا فقط.")
+            await tgbot.BOT.send_file(gz, cap)
+            memory.kv_set("backup_last", {"ts": time.time(), "size": size, "ok": True})
+            memory.log_event(f"💾 أُرسلت النسخة الاحتياطية إلى البوت ({size / 1e6:.1f}MB)")
+        except Exception as e:
+            memory.kv_set("backup_last", {"ts": time.time(), "ok": False, "error": str(e)[:150]})
+            memory.log_event(f"⚠️ فشلت النسخة الاحتياطية: {e}", "warn")
+        finally:
+            for f in (tmp, gz):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+
+    def _open_upnl(self):
+        tot = 0.0
+        for p in self.broker.positions.values():
+            px = self.prices.get(p["symbol"], p["entry"])
+            tot += (px - p["entry"]) * p["qty"] * (1 if p["side"] == "long" else -1) + p.get("realized", 0.0)
+        return tot
+
+    def audit_snapshot(self):
+        """لقطة يومية: الرصيد الحقيقي في Binance + ربح الصفقات المفتوحة + مجموع الإيداعات/السحوبات حتى الآن."""
+        snaps = memory.kv_get(f"audit_snaps_{self.mode}", []) or []
+        snaps.append({"ts": time.time(), "bal": self.equity, "upnl": self._open_upnl(),
+                      "flows": float(memory.kv_get(f"flows_{self.mode}", 0.0) or 0.0)})
+        memory.kv_set(f"audit_snaps_{self.mode}", snaps[-60:])
+
+    def run_audit(self, days=7):
+        """🧾 هل أرقام الوكيل = أرقام Binance؟ يقارن ربح الوكيل المسجّل بالتغير الحقيقي في الرصيد (بعد طرح الإيداع والسحب)."""
+        snaps = memory.kv_get(f"audit_snaps_{self.mode}", []) or []
+        now = time.time()
+        old = [x for x in snaps if x["ts"] <= now - (days - 0.5) * 86400]
+        s0 = old[-1] if old else (snaps[0] if snaps and now - snaps[0]["ts"] > 2 * 86400 else None)
+        if not s0:
+            return None
+        c = memory._conn()
+        try:
+            row = c.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0), COALESCE(SUM(qty*entry),0) FROM trades "
+                            "WHERE mode=? AND shadow=0 AND closed>=?", (self.mode, s0["ts"])).fetchone()
+        finally:
+            c.close()
+        n, closed, vol = int(row[0]), float(row[1]), float(row[2])
+        flows_now = float(memory.kv_get(f"flows_{self.mode}", 0.0) or 0.0)
+        flows = flows_now - s0["flows"]
+        real = (self.equity - s0["bal"]) - flows
+        agent = closed + (self._open_upnl() - s0["upnl"])
+        gap = real - agent
+        tol = max(1.0, 0.1 * abs(agent))
+        ok = abs(gap) <= tol
+        a = {"ts": now, "days": round((now - s0["ts"]) / 86400, 1), "n": n, "agent": agent, "real": real, "gap": gap,
+             "flows": flows, "ok": ok, "hidden": self.hidden_cost()}
+        # 🧠 الوكيل يتعلم: إن كانت النتيجة الحقيقية أسوأ من المسجّلة => تكلفة خفية => فلتر التكاليف يشتد
+        if n >= 10 and vol > 0:
+            extra = max(0.0, -gap) / (2 * vol)          # نسبة لكل اتجاه (دخول/خروج)
+            new = min(0.003, 0.5 * self.hidden_cost() + 0.5 * extra)  # تحديث تدريجي، وسقف 0.3%
+            if abs(new - self.hidden_cost()) > 0.00005:
+                memory.kv_set(f"hidden_cost_{self.mode}", new)
+                a["hidden"] = new
+                memory.log_event(f"🧾 التدقيق: تكلفة خفية {new:.3%} لكل اتجاه — فلتر التكاليف صار "
+                                 f"{'أشد: يتجنب الصفقات الصغيرة الربح التي تأكلها التكاليف' if new > 0.0001 else 'عادياً'}", "learn")
+        memory.kv_set(f"audit_last_{self.mode}", a)
+        return a
+
+    def audit_text(self, a):
+        L = [f"🧾 تدقيق الحسابات — آخر {a['days']:g} يوم", "",
+             f"الوكيل سجّل: {a['agent']:+.2f}$ ({a['n']} صفقة مغلقة + المفتوحة)",
+             f"رصيدك في Binance تغيّر فعلياً: {a['real']:+.2f}$",
+             f"   (بعد طرح الإيداع والسحب: {a['flows']:+.2f}$)", ""]
+        if a["ok"]:
+            L.append(f"✅ متطابق (الفرق {a['gap']:+.2f}$ فقط) — أرقام الوكيل صادقة.")
+        elif a["gap"] < 0:
+            L.append(f"⚠️ الحقيقة أسوأ بـ {-a['gap']:.2f}$ من المسجّل. الأسباب المحتملة: انزلاق سعري، رسوم أعلى من المتوقع، أو صفقات صغيرة.")
+            L.append("🧠 الوكيل رفع تقديره للتكاليف، فصار يتجنب الصفقات التي ربحها المتوقع صغير.")
+        else:
+            L.append(f"ℹ️ الحقيقة أفضل بـ {a['gap']:.2f}$ من المسجّل (غالباً رسوم أقل بفضل BNB أو تمويل مستلم).")
+        return "\n".join(L)
+
     # ================================================================ 🤖 بوت تيليجرام
     HELP = ("🤖 أوامر الوكيل:\n\n"
             "الحالة — الرصيد وربح اليوم وهل يعمل\n"
@@ -1185,7 +1344,9 @@ class Agent:
             "أغلق الكل — إغلاق كل الصفقات (يطلب تأكيداً)\n"
             "المخاطرة 1 — مخاطرة التوصيات: 0.5 أو 1 أو 2\n"
             "التقرير — هل القناة نافعة؟\n"
-            "الملخص — ملخص الصباح الآن")
+            "الملخص — ملخص الصباح الآن\n"
+            "التدقيق — هل أرقام الوكيل = أرقام Binance؟\n"
+            "نسخة احتياطية — يرسل لك نسخة الآن")
 
     @staticmethod
     def _norm(t):
@@ -1256,6 +1417,15 @@ class Agent:
             return self.bot_channel_report()
         if t in ("الملخص", "ملخص", "brief"):
             return self.bot_brief()
+        if t in ("التدقيق", "تدقيق", "audit"):
+            if self.mode == "paper":
+                return "التدقيق للحساب الحقيقي أو التجريبي فقط."
+            a = self.run_audit(7)
+            return self.audit_text(a) if a else "🧾 التدقيق يحتاج يومين على الأقل من اللقطات اليومية — جرّب لاحقاً."
+        if t in ("نسخه احتياطيه", "نسخه", "backup"):
+            await self.send_backup()
+            b = memory.kv_get("backup_last") or {}
+            return "💾 أُرسلت النسخة ☝️" if b.get("ok") else f"⚠️ فشلت النسخة: {b.get('error')}"
         if t in ("اغلق الكل", "اقفل الكل", "close all"):
             n = len(self.broker.positions)
             if not n:
@@ -2702,6 +2872,8 @@ class Agent:
             "autopsy": self.autopsy.summary(),
             "tg": self.tg_summary(),
             "bot": tgbot.BOT.summary(),
+            "audit": memory.kv_get(f"audit_last_{self.mode}"),
+            "backup": memory.kv_get("backup_last"),
             "exit_audit": self.exit_audit.summary(),
             "rotation": self.rotation.summary(),
             "why": self.why_not(),
