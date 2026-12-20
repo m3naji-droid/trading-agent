@@ -18,7 +18,7 @@ from . import notify, performance
 from .indicators import enrich
 from .regime import detect_regime, HIGH_RISK, TREND_UP, TREND_DOWN, LABELS_AR
 from . import smc as smc_mod
-from .strategies import run_all, apply_orderflow, features, metrics, STRATEGY_AR, STRATEGIES, ORIGINAL, Signal
+from .strategies import run_all, apply_orderflow, features, metrics, STRATEGY_AR, STRATEGIES, ORIGINAL, Signal, LAB, LAB_MIN_N, LAB_MIN_T
 from .cross import add_btc_link, add_rs, add_funding, rs_panel
 from .darwin import accepts
 from . import study, execution
@@ -36,7 +36,7 @@ from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
 from .exitaudit import ExitAudit, RULES as EXIT_RULES
 from .telegram import TelegramSignals
-from . import tgparse, tgtrack, tgbot
+from . import tgparse, tgtrack, tgbot, entrylab
 from .darwin import DEFAULT as GENOME_DEFAULT
 from .config import fee_for
 from .macro import Rotation
@@ -641,6 +641,10 @@ class Agent:
             await self._open_position(sym, ctx, sig, conf, feats, why, slots, cn, cmult, cnote, meta)
 
     async def _open_position(self, sym, ctx, sig, conf, feats, why, slots, cn=None, cmult=1.0, cnote="", meta=None):
+        if sym in self._pend_entries():
+            return  # ينتظر دخولاً أذكى على نفس العملة
+        if len(self.broker.positions) + len(self._pend_entries()) >= settings.max_open_positions:
+            return
         price = self.prices.get(sym, sig.entry)
         # إعادة حساب الوقف والهدف على السعر الحالي بنفس المسافات، ثم تطبيق جينات داروين للبطل
         genome = self.darwin.champion(sig.strategy)
@@ -703,6 +707,18 @@ class Agent:
                                                            "🐢 الوضع الآمن: نصف الحجم" if self.safe_factor() < 1 else "") if x],
                "risk_usd": sz["risk_usd"], "conf": conf,
                "genome": genome, "council": cn, "meme": meme, "meta": meta or {}}
+        # 📉 الدخول الأذكى: انتظار ارتداد صغير بدل مطاردة السعر (الإشارات القوية جداً تدخل فوراً)
+        pref = entrylab.pref_price(price, sig.stop, atr, sig.side)
+        self._entry_lab_add(sym, sig, price, pref)
+        if self.smart_entry_on() and conf < 0.72 and abs(price - pref) > price * 0.0005:
+            pend = self._pend_entries()
+            pend[sym] = {"pos": pos, "pref": pref, "price": price, "created": time.time(),
+                         "exp": time.time() + entrylab.WAIT_BARS * 3600,
+                         "run": price + d * entrylab.RUNAWAY * dist, "side": sig.side}
+            memory.kv_set("entry_pending", pend)
+            memory.log_event(f"📉 دخول أذكى {sym} ({STRATEGY_AR[sig.strategy]}): بدل الشراء الآن عند {price:.6g} "
+                             f"ينتظر {pref:.6g} حتى {entrylab.WAIT_BARS} ساعات — يُلغى إن هرب السعر أو لمس الوقف", "trade")
+            return
         try:
             if self.mode == "paper":
                 fill, fee_rate = None, None
@@ -1207,6 +1223,7 @@ class Agent:
                 if loc.hour >= 3 and memory.kv_get("backup_day") != day and tgbot.BOT.bound:
                     memory.kv_set("backup_day", day)
                     await self.send_backup()
+                await self.entry_lab_step()
                 if self.mode != "paper" and memory.kv_get(f"audit_day_{self.mode}") != day:
                     memory.kv_set(f"audit_day_{self.mode}", day)
                     self.audit_snapshot()
@@ -1981,7 +1998,101 @@ class Agent:
         notify.send(f"{label} {pos['symbol'].split('/')[0]}", note, tags=["heavy_plus_sign"])
         return note
 
+    # ================================================================ 📉 الدخول الأذكى
+    def _pend_entries(self):
+        if not hasattr(self, "_pe"):
+            self._pe = memory.kv_get("entry_pending", {}) or {}
+        return self._pe
+
+    def smart_entry_on(self):
+        return bool(memory.kv_get(f"smart_entry_{self.mode}", True))
+
+    def _entry_lab_add(self, sym, sig, price, pref):
+        recs = memory.kv_get(f"entry_lab_{self.mode}", []) or []
+        recs.append({"sym": sym, "side": sig.side, "ts": time.time(), "price": price, "pref": pref,
+                     "stop": sig.stop, "target": sig.target, "r_m": None})
+        memory.kv_set(f"entry_lab_{self.mode}", recs[-300:])
+
+    async def entry_step(self):
+        pend = self._pend_entries()
+        if not pend:
+            return
+        for sym, w in list(pend.items()):
+            pos, d = w["pos"], (1 if w["side"] == "long" else -1)
+            try:
+                price = float((await self.spot.fetch_ticker(sym))["last"])
+            except Exception:
+                price = self.prices.get(sym)
+            if not price:
+                continue
+            why = None
+            if time.time() > w["exp"]:
+                why = f"انتهت {entrylab.WAIT_BARS} ساعات دون ارتداد — فاتت"
+            elif (price - w["run"]) * d >= 0:
+                why = "السعر هرب نحو الهدف دون ارتداد — فاتت"
+            elif (price - pos["stop"]) * d <= 0:
+                why = "السعر نزل للوقف قبل الدخول — وفّرنا خسارة ✅"
+            elif (price - w["pref"]) * d <= 0:
+                if self.risk.frozen or self.data_stale() or not self.running:
+                    why = "التداول متوقف لحظة الوصول للسعر"
+                elif len(self.broker.positions) >= settings.max_open_positions or \
+                        any(x["symbol"] == sym for x in self.broker.positions.values()):
+                    why = "لا مكان لصفقة جديدة"
+                else:
+                    pend.pop(sym, None)
+                    memory.kv_set("entry_pending", pend)
+                    try:
+                        pos = await self.broker.open(pos, price)
+                    except Exception as e:
+                        memory.log_event(f"❌ فشل فتح {sym} (دخول أذكى): {e}", "warn")
+                        continue
+                    pos["risk_usd"] = pos["qty"] * abs(pos["entry"] - pos["stop"])
+                    save = abs(w["price"] - pos["entry"]) / w["price"]
+                    side_ar = "شراء" if w["side"] == "long" else "بيع"
+                    memory.log_event(f"📈 فتح {side_ar} {sym} ({pos['market']} x{pos['leverage']}) | {STRATEGY_AR[pos['strategy']]} | "
+                                     f"📉 دخول أذكى بسعر أفضل بـ {save:.2%} ({pos['entry']:.6g} بدل {w['price']:.6g}) — "
+                                     f"مخاطرة أقل {pos['risk_usd']:.2f}$ بنفس الهدف", "trade")
+                    notify.send(f"📈 {side_ar} {sym.split('/')[0]} (دخول أذكى)",
+                                f"{STRATEGY_AR[pos['strategy']]}\nدخول {pos['entry']:.6g} بدل {w['price']:.6g} (أفضل بـ {save:.2%})\n"
+                                f"وقف {pos['stop']:.6g} · هدف {pos['target']:.6g}", tags=["chart_with_upwards_trend"])
+                    continue
+            if why:
+                pend.pop(sym, None)
+                memory.kv_set("entry_pending", pend)
+                memory.log_event(f"📉 دخول أذكى {sym}: أُلغي — {why}")
+
+    async def entry_lab_step(self):
+        """يقيّم الإشارات القديمة (72 ساعة) بالسياستين، ويقرر: هل الانتظار أفضل من الشراء الفوري؟"""
+        key = f"entry_lab_{self.mode}"
+        recs = memory.kv_get(key, []) or []
+        n = 0
+        for r in recs:
+            if r.get("r_m") is not None or time.time() - r["ts"] < entrylab.LIFE_BARS * 3600 + 600 or n >= 10:
+                continue
+            n += 1
+            try:
+                bars = await self.spot.fetch_ohlcv(r["sym"], "1h", since=int(r["ts"] * 1000), limit=entrylab.LIFE_BARS + 2)
+            except Exception:
+                continue
+            bars = [b for b in bars if b[0] / 1000 >= r["ts"] - 60]
+            if bars:
+                r["r_m"], r["r_s"], r["wait"] = entrylab.evaluate(r, bars)
+        if n:
+            memory.kv_set(key, recs)
+        sm = entrylab.summary(recs)
+        on = self.smart_entry_on()
+        if sm["n"] >= entrylab.MIN_N:
+            if on and sm["diff"] < -0.05:
+                memory.kv_set(f"smart_entry_{self.mode}", False)
+                memory.log_event(f"📉 الدخول الأذكى أُوقف تلقائياً: على {sm['n']} إشارة كان الانتظار أسوأ "
+                                 f"({sm['avg_s']:+.2f}R مقابل {sm['avg_m']:+.2f}R للشراء الفوري) — عودة للشراء الفوري", "learn")
+            elif not on and sm["diff"] > 0.05:
+                memory.kv_set(f"smart_entry_{self.mode}", True)
+                memory.log_event(f"📉 الدخول الأذكى أُعيد تلقائياً: الانتظار أفضل ({sm['avg_s']:+.2f}R مقابل {sm['avg_m']:+.2f}R)", "learn")
+        return sm
+
     async def tg_pending_step(self):
+        await self.entry_step()
         await self.tg_tranche_step()
         pend = memory.kv_get("tg_pending", []) or []
         if not pend:
@@ -2467,7 +2578,7 @@ class Agent:
             memory.kv_set("darwin", {})
             memory.kv_set("darwin_history", [])
             self.darwin = Darwin(list(STRATEGIES))
-            st = self.study = {"version": 3, "done": [], "agg": {}, "started": time.time()}
+            st = self.study = {"version": 3, "done": [], "agg": {}, "started": time.time(), "plan": list(STRATEGIES)}
             memory.kv_set("study", st)
             memory.log_event("📚 إعادة الدراسة بقواعد أنظف: داروين يتعلم من 70% فقط والامتحان المخفي يبقى مخفياً فعلاً، "
                              "والاعتماد يحتاج 50 صفقة وقوة دليل t≥2.5 (تعمل في الخلفية، والاعتمادات الحالية تبقى حتى تنتهي)", "learn")
@@ -2544,7 +2655,8 @@ class Agent:
             okm = [STRATEGY_AR[k] for k, g in self.gate_meme.items() if g["status"] == "approved"]
             memory.log_event(f"🐸 الاختبار المخفي للعملات الميمية: {'، '.join(okm) or 'لم تنجح أي استراتيجية بعد'}", "learn")
         st["finished"] = time.time()
-        st["strategies"] = list(STRATEGIES)
+        # ما دُرس على كل العملات من البداية فقط؛ الأحدث (أُضيفت أثناء الدراسة) تُدرس دراسة تكميلية كاملة
+        st["strategies"] = st.get("plan") or [k for k in STRATEGIES if k not in ("sweep_reclaim", "capitulation", "divergence_level")]
         memory.kv_set("study", st)
         memory.kv_set("darwin_seeded", True)
         self.pretrain_status = "done"
@@ -2562,6 +2674,9 @@ class Agent:
         st = self.study
         names = "، ".join(STRATEGY_AR[k] for k in only)
         memory.log_event(f"📚 دراسة تكميلية لـ {len(only)} استراتيجيات جديدة على سنتين من التاريخ: {names}", "learn")
+        for k in only:  # بداية نظيفة: لا تُجمع مع نتائج جزئية من دراسة سابقة
+            self.study.get("agg", {}).pop(k, None)
+            self.study.get("agg_meme", {}).pop(k, None)
         self.study_progress.update(phase=f"دراسة تكميلية ({len(only)} استراتيجيات)", pct=0.0)
         bars = settings.pretrain_bars
         raw1 = {}
@@ -2615,9 +2730,23 @@ class Agent:
             g = self.gate_meme.get(strategy)
             return g["status"] if g else "testing"
         g = self.gate.get(strategy)
-        if g:
-            return g["status"]
-        return "approved" if strategy in ORIGINAL else "testing"  # قبل انتهاء الدراسة: القديمة فقط
+        st_ = g["status"] if g else ("approved" if strategy in ORIGINAL else "testing")  # قبل انتهاء الدراسة: القديمة فقط
+        if st_ == "approved" and strategy in LAB and not self.lab_proven(strategy)[0]:
+            return "testing"  # 🧪 المختبر: نجحت في الدراسة لكنها لم تثبت نفسها حياً بعد
+        return st_
+
+    def lab_proven(self, strategy):
+        """🧪 استراتيجيات المختبر تحتاج دليلاً حياً على الورق: 30 صفقة ظلية على الأقل، متوسط موجب، وقوة دليل t≥1.5."""
+        if time.time() - getattr(self, "_lab_t", 0) > 3600:
+            self._lab_t = time.time()
+            try:
+                self._lab_ev = study._live_evidence(self.mode)
+            except Exception:
+                self._lab_ev = {}
+        ev = (getattr(self, "_lab_ev", None) or {}).get(strategy) or {"n": 0, "avg": 0.0, "t": 0.0}
+        ok = ev["n"] >= LAB_MIN_N and ev["avg"] > 0 and ev["t"] >= LAB_MIN_T
+        return ok, (f"🧪 مختبر: دليل حي {ev['n']}/{LAB_MIN_N} صفقة على الورق، متوسط {ev['avg']:+.2f}R، t={ev['t']:.1f}"
+                    + (" ✅" if ok else f" (المطلوب t≥{LAB_MIN_T} ومتوسط موجب)"))
 
     async def dream(self):
         """🌙 حلم الوكيل: إعادة محاكاة آخر 30 يوماً بكل الاستراتيجيات والجينات."""
@@ -2873,6 +3002,9 @@ class Agent:
             "tg": self.tg_summary(),
             "bot": tgbot.BOT.summary(),
             "audit": memory.kv_get(f"audit_last_{self.mode}"),
+            "entry": {"on": self.smart_entry_on(), "pending": [{"sym": k, "pref": v["pref"], "price": v["price"], "exp": v["exp"],
+                                                                "side": v["side"]} for k, v in self._pend_entries().items()],
+                      "lab": entrylab.summary(memory.kv_get(f"entry_lab_{self.mode}", []) or [])},
             "backup": memory.kv_get("backup_last"),
             "exit_audit": self.exit_audit.summary(),
             "rotation": self.rotation.summary(),
@@ -2884,7 +3016,8 @@ class Agent:
             "realtime": {"on": self.radar.connected and time.time() - self.radar.last_msg < 30,
                          "ticks": self.ticks["n"], "actions": self.ticks["actions"],
                          "next_close": (time.time() // CANDLE + 1) * CANDLE, "fresh": self.fresh_candle()},
-            "gate": {k: {"status": self.gate_status(k), **{x: y for x, y in self.gate.get(k, {}).items() if x != "ts"}}
+            "gate": {k: {"status": self.gate_status(k), **{x: y for x, y in self.gate.get(k, {}).items() if x != "ts"},
+                         **({"lab": self.lab_proven(k)[1]} if k in LAB else {})}
                      for k in STRATEGIES},
             "strategy_names": STRATEGY_AR,
             "gate_meme": {k: {"status": self.gate_status(k, True), **{x: y for x, y in self.gate_meme.get(k, {}).items() if x != "ts"}}

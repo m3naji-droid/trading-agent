@@ -524,6 +524,147 @@ def donchian_daily(ctx):
     return None
 
 
+# ================================================================ القاع والقمة (v36)
+def _swing_targets(sub, idx, price, side):
+    vals = [sub["high"].values[i] for i in idx] if side == "long" else [sub["low"].values[i] for i in idx]
+    vals = [v for v in vals if (v > price if side == "long" else v < price)]
+    return (min(vals) if side == "long" else max(vals)) if vals else None
+
+
+def sweep_reclaim(ctx):
+    """🎣 كسر قاع (أو قمة) مهم كسراً كاذباً: السعر يضرب أوامر الوقف تحت القاع ثم تُغلق الشمعة فوقه بحجم مرتفع.
+    الوقف تحت أدنى نقطة للكسر، والهدف السيولة عند القمة السابقة."""
+    df, reg = ctx["df"], ctx["regime"]["regime"]
+    if len(df) < 90:
+        return None  # (لا نمنع "الخطر العالي": شمعة الكسر نفسها عنيفة فتصنّف السوق خطراً — نخفض الثقة فقط)
+    l = df.iloc[-1]
+    a = l["atr"]
+    if not _ok(a) or a <= 0:
+        return None
+    rx = _relax(ctx)
+    hr = -0.04 if reg == HIGH_RISK else 0.0
+    sub = df.iloc[-90:-3]                       # المستويات: قيعان/قمم عمرها 3–90 شمعة
+    highs, lows = swing_points(sub, 4)
+    rng = max(l["high"] - l["low"], 1e-12)
+    vz = l.get("vol_z")
+    volok = _ok(vz) and vz >= (0.5 if rx else 1.0)
+    if lows:
+        L = min(sub["low"].values[i] for i in lows[-4:])
+        if (l["low"] < L - 0.1 * a and l["close"] > L and l["close"] > l["open"] and volok
+                and (l["close"] - l["low"]) >= 0.55 * rng and df["low"].iloc[-4:-1].min() > L):
+            stop = l["low"] - 0.25 * a
+            tgt = _swing_targets(sub, highs, l["close"], "long")
+            rr = max(1.5, min(4.0, (tgt - l["close"]) / (l["close"] - stop))) if tgt else 2.5
+            conf = 0.58 + hr + (0.04 if reg != TREND_DOWN else 0) + (0.03 if vz >= 2 else 0)
+            return _mk("sweep_reclaim", "long", l["close"], a, 1.0, rr, conf,
+                       [f"كسر كاذب لقاع مهم {L:.6g} ثم إغلاق فوقه (ضرب أوامر الوقف)", f"حجم مرتفع (z={vz:.1f})",
+                        "الهدف: السيولة عند القمة السابقة"], stop_override=stop)
+    if highs:
+        H = max(sub["high"].values[i] for i in highs[-4:])
+        if (l["high"] > H + 0.1 * a and l["close"] < H and l["close"] < l["open"] and volok
+                and (l["high"] - l["close"]) >= 0.55 * rng and df["high"].iloc[-4:-1].max() < H):
+            stop = l["high"] + 0.25 * a
+            tgt = _swing_targets(sub, lows, l["close"], "short")
+            rr = max(1.5, min(4.0, (l["close"] - tgt) / (stop - l["close"]))) if tgt else 2.5
+            conf = 0.58 + hr + (0.04 if reg != TREND_UP else 0) + (0.03 if vz >= 2 else 0)
+            return _mk("sweep_reclaim", "short", l["close"], a, 1.0, rr, conf,
+                       [f"كسر كاذب لقمة مهمة {H:.6g} ثم إغلاق تحتها (ضرب أوامر الوقف)", f"حجم مرتفع (z={vz:.1f})",
+                        "الهدف: السيولة عند القاع السابق"], stop_override=stop)
+    return None
+
+
+def capitulation(ctx):
+    """🌊 الاستسلام: انهيار حاد بحجم ضخم وتشبع بيعي شديد، ثم شمعة ارتداد تغلق فوق قمة الشمعة السابقة.
+    (والعكس في القمة: صعود هستيري ثم شمعة انعكاس). 🧪 تحت الاختبار حتى تثبت نفسها حياً."""
+    df = ctx["df"]
+    if len(df) < 60:
+        return None
+    l, p = df.iloc[-1], df.iloc[-2]
+    a = l["atr"]
+    if not _ok(a) or a <= 0:
+        return None
+    rx = _relax(ctx)
+    f = l.get("funding")
+    vz = df["vol_z"].iloc[-5:].max()
+    if not _ok(vz):
+        return None
+    mv = (2.5 if rx else 3.5) * a
+    peak, trough = df["high"].iloc[-14:-1].max(), df["low"].iloc[-5:].min()
+    if (peak - trough >= mv and vz >= (1.5 if rx else 2.5) and df["rsi"].iloc[-5:].min() <= (28 if rx else 22)
+            and l["close"] > p["high"] and l["close"] > l["open"] and l["low"] <= trough + 0.5 * a):
+        stop = trough - 0.3 * a
+        tgt = trough + 0.5 * (peak - trough)
+        rr = max(1.3, min(4.0, (tgt - l["close"]) / (l["close"] - stop)))
+        r = [f"انهيار {(peak - trough) / a:.1f}×ATR بحجم ضخم (z={vz:.1f})", f"تشبع بيعي RSI={df['rsi'].iloc[-5:].min():.0f}",
+             "شمعة ارتداد أغلقت فوق قمة السابقة"]
+        conf = 0.57
+        if _ok(f) and f < 0:
+            conf += 0.04
+            r.append(f"تمويل سالب {f * 100:.3f}% (الجميع يراهن على الهبوط)")
+        return _mk("capitulation", "long", l["close"], a, 1.0, rr, conf, r, stop_override=stop)
+    trough2, peak2 = df["low"].iloc[-14:-1].min(), df["high"].iloc[-5:].max()
+    if (peak2 - trough2 >= mv and vz >= (1.5 if rx else 2.5) and df["rsi"].iloc[-5:].max() >= (72 if rx else 78)
+            and l["close"] < p["low"] and l["close"] < l["open"] and l["high"] >= peak2 - 0.5 * a):
+        stop = peak2 + 0.3 * a
+        tgt = peak2 - 0.5 * (peak2 - trough2)
+        rr = max(1.3, min(4.0, (l["close"] - tgt) / (stop - l["close"])))
+        r = [f"صعود هستيري {(peak2 - trough2) / a:.1f}×ATR بحجم ضخم (z={vz:.1f})", f"تشبع شرائي RSI={df['rsi'].iloc[-5:].max():.0f}",
+             "شمعة انعكاس أغلقت تحت قاع السابقة"]
+        conf = 0.57
+        if _ok(f) and f > 0.0003:
+            conf += 0.04
+            r.append(f"تمويل مرتفع {f * 100:.3f}% (الجميع متحمس للصعود)")
+        return _mk("capitulation", "short", l["close"], a, 1.0, rr, conf, r, stop_override=stop)
+    return None
+
+
+def divergence_level(ctx):
+    """📉 انحراف عند مستوى مهم: قاع أدنى بزخم أقوى (RSI) وحجم بيع أضعف، عند قاع النطاق (100 شمعة)،
+    ثم شمعة تأكيد تغلق فوق قمة السابقة. (والعكس عند القمة). 🧪 تحت الاختبار حتى تثبت نفسها حياً."""
+    df = ctx["df"]
+    if len(df) < 110:
+        return None
+    sub = df.iloc[-60:]
+    highs, lows = swing_points(sub, 3)
+    l, p = df.iloc[-1], df.iloc[-2]
+    a = l["atr"]
+    if not _ok(a) or a <= 0:
+        return None
+    n = len(sub)
+    rx = _relax(ctx)
+    tol = (1.0 if rx else 0.5) * a
+    if len(lows) >= 2:
+        i1, i2 = lows[-2], lows[-1]
+        L, R, V = sub["low"].values, sub["rsi"].values, sub["volume"].values
+        floor = df["low"].iloc[-110:-15].min()
+        if (n - i2 <= 8 and i2 - i1 >= 5 and L[i2] < L[i1] and R[i2] > R[i1] + (2 if rx else 4) and R[i1] < 35
+                and V[i2] <= V[i1] * 1.1 and L[i2] <= floor + tol and l["close"] > p["high"] and l["close"] > l["open"]):
+            stop = L[i2] - 0.3 * a
+            tgt = sub["high"].values[i1:i2 + 1].max()
+            rr = max(1.5, min(4.0, (tgt - l["close"]) / (l["close"] - stop))) if tgt > l["close"] else 2.0
+            return _mk("divergence_level", "long", l["close"], a, 1.0, rr, 0.58,
+                       ["قاع أدنى بزخم أقوى (انحراف إيجابي) وحجم بيع أضعف", f"عند قاع النطاق ({floor:.6g})",
+                        "شمعة تأكيد أغلقت فوق قمة السابقة"], stop_override=stop)
+    if len(highs) >= 2:
+        i1, i2 = highs[-2], highs[-1]
+        H, R, V = sub["high"].values, sub["rsi"].values, sub["volume"].values
+        ceil = df["high"].iloc[-110:-15].max()
+        if (n - i2 <= 8 and i2 - i1 >= 5 and H[i2] > H[i1] and R[i2] < R[i1] - (2 if rx else 4) and R[i1] > 65
+                and V[i2] <= V[i1] * 1.1 and H[i2] >= ceil - tol and l["close"] < p["low"] and l["close"] < l["open"]):
+            stop = H[i2] + 0.3 * a
+            tgt = sub["low"].values[i1:i2 + 1].min()
+            rr = max(1.5, min(4.0, (l["close"] - tgt) / (stop - l["close"]))) if tgt < l["close"] else 2.0
+            return _mk("divergence_level", "short", l["close"], a, 1.0, rr, 0.58,
+                       ["قمة أعلى بزخم أضعف (انحراف سلبي) وحجم شراء أضعف", f"عند قمة النطاق ({ceil:.6g})",
+                        "شمعة تأكيد أغلقت تحت قاع السابقة"], stop_override=stop)
+    return None
+
+
+# 🧪 المختبر: لا تُستخدم بأموال حقيقية حتى تنجح في الدراسة (سنتان + الامتحان المخفي) **و** تثبت نفسها حياً على الورق
+LAB = {"capitulation", "divergence_level"}
+LAB_MIN_N, LAB_MIN_T = 30, 1.5
+
+
 ORIGINAL = ["momentum_breakout", "trend_pullback", "mean_reversion", "smc_reversal"]
 STRATEGIES = {
     "momentum_breakout": momentum_breakout,
@@ -546,6 +687,9 @@ STRATEGIES = {
     "breakout_retest": breakout_retest,
     "tsmom_daily": tsmom_daily,
     "donchian_daily": donchian_daily,
+    "sweep_reclaim": sweep_reclaim,
+    "capitulation": capitulation,
+    "divergence_level": divergence_level,
 }
 
 STRATEGY_AR = {
@@ -569,6 +713,9 @@ STRATEGY_AR = {
     "breakout_retest": "الاختراق ثم إعادة الاختبار",
     "tsmom_daily": "زخم الشهر (يومي)",
     "donchian_daily": "اختراق 20 يوماً",
+    "sweep_reclaim": "🎣 كسر القاع الكاذب",
+    "capitulation": "🌊 الاستسلام (مختبر)",
+    "divergence_level": "📉 الانحراف عند مستوى (مختبر)",
     "telegram": "📨 توصيات تيليجرام",
 }
 
