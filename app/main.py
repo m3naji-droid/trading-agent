@@ -255,6 +255,17 @@ async def maint(req: Request):
     raise HTTPException(400, "أمر غير معروف")
 
 
+@app.post("/api/limits")
+async def limits_ctl(req: Request):
+    """🚦 حدود الصفقات: أقصى صفقات مفتوحة معاً + حد يومي لصفقات الوكيل."""
+    auth(req)
+    b = await req.json()
+    try:
+        return {"ok": True, **agent.set_limits(b.get("max_positions"), b.get("agent_max_day"))}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/api/bot")
 async def bot_ctl(req: Request):
     """🤖 ربط بوت تيليجرام الخاص بك."""

@@ -272,6 +272,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
 <section class="tab" id="t-set">
   <div class="jump" id="j-set"></div>
   <div class="card" id="sec-bn" data-k="bn"><h2>🔗 ربط Binance</h2><div id="bn"><div class="sk"></div><div class="sk s2"></div></div></div>
+  <div class="card" id="sec-lim" data-k="lim"><h2>🚦 حدود الصفقات</h2><div id="lim"><div class="sk"></div></div></div>
   <div class="card" id="sec-bot" data-k="bot"><h2>🤖 بوت تيليجرام (أوامر وإشعارات)</h2><div id="bot"><div class="sk"></div></div></div>
   <div class="card" id="sec-tg" data-k="tg"><h2>📨 توصيات تيليجرام</h2><div id="tg"><div class="sk"></div></div></div>
   <div class="card" id="sec-ctl" data-k="ctl"><h2>التحكم</h2>
@@ -437,7 +438,7 @@ function renderTG(){if(!S||!$('tg'))return;const t=S.tg||{};let h='';
   const L=(arr,cur,key)=>arr.map(([v,l])=>`<button class="${cur==v?'pri':''}" onclick="tgAct('settings',{${key}:${v}})">${l}</button>`).join('');
   h+=`<div class="ev"><b>🚦 حدود القناة</b><div class="reasons">حتى لا تحجز توصيات القناة كل رصيدك</div>
    <div class="reasons" style="margin-top:6px">أقصى صفقات في اليوم</div><div class="btns">${L([[3,'3'],[5,'5'],[10,'10']],t.max_day||5,'max_day')}</div>
-   <div class="reasons">أقصى صفقات مفتوحة معاً</div><div class="btns">${L([[2,'2'],[3,'3'],[5,'5']],t.max_open||3,'max_open')}</div>
+   <div class="reasons">أقصى صفقات مفتوحة معاً من القناة <span class="mut">(لا يتجاوز الحد العام: ${(S.limits||{}).max_positions||3} — غيّره من بطاقة 🚦 حدود الصفقات)</span></div><div class="btns">${L([[2,'2'],[3,'3'],[5,'5']],t.max_open||3,'max_open')}</div>
    <div class="reasons">أقصى حصة من الرصيد للقناة</div><div class="btns">${L([[0.4,'40%'],[0.6,'60%'],[0.8,'80%']],t.max_share||0.6,'max_share')}</div></div>
    <div class="row"><div><b>💵 الدخول على دفعتين</b><div class="reasons">${t.limit_entry!==false?'🟢 نصف المبلغ فوراً، والنصف الثاني عند سعر الدخول الثاني إن نزل إليه — والخسارة الكلية عند الوقف لا تتجاوز نسبة المخاطرة':'⚪ دفعة واحدة فوراً بسعر السوق'}</div></div><button onclick="tgAct('settings',{limit_entry:${t.limit_entry===false}})">${t.limit_entry!==false?'إيقاف':'تشغيل'}</button></div>`;
   h+=`<div class="ev"><b>🎯 المخاطرة لكل توصية</b><div class="reasons">الخسارة لو ضُرب الوقف = هذه النسبة من رصيدك (~${f2((S.equity||0)*(t.risk||0.01))}$)</div><div class="btns">${rk}</div>
@@ -523,6 +524,16 @@ function renderBot(){if(!S||!$('bot'))return;const b=S.bot||{};let h='';
   <div class="btns"><button onclick="botAct('test')">🔔 رسالة تجريبية</button><button onclick="botAct('brief_now')">☀️ الملخص الآن</button><button onclick="if(confirm('فصل البوت؟'))botAct('unlink')">فصل</button></div>`+
   info(`<b>الأوامر</b> (اكتبها للبوت):<br>• <b>الحالة</b> — الرصيد وربح اليوم<br>• <b>الصفقات</b> — المفتوحة الآن<br>• <b>إيقاف</b> / <b>تشغيل</b> — كل الصفقات الجديدة<br>• <b>إيقاف القناة</b> / <b>تشغيل القناة</b><br>• <b>أغلق BTC</b> أو <b>أغلق الكل</b> — يطلب «تأكيد»<br>• <b>المخاطرة 1</b> — 0.5 أو 1 أو 2<br>• <b>التقرير</b> — هل القناة نافعة؟<br>• <b>الملخص</b> — ملخص الصباح الآن<br>• <b>مساعدة</b><br><br>🔒 البوت يرد عليك أنت فقط، ولا يستطيع سحب أموال أو تغيير مفاتيح Binance.`,'📋 قائمة الأوامر')}
  $('bot').innerHTML=h+busy+err}
+async function limAct(b){try{await api('/api/limits',{method:'POST',body:JSON.stringify(b)});await refresh()}catch(e){if(e)alert(e.message)}}
+function renderLim(s){const L=s.limits;if(!L||!$('lim'))return;
+ const B=(arr,cur,key)=>arr.map(([v,l])=>`<button class="${cur==v?'pri':''}" onclick="limAct({${key}:${v}})">${l}</button>`).join('');
+ $('lim').innerHTML=`<div class="ev"><b>📦 أقصى صفقات مفتوحة معاً (الوكيل + القناة)</b><div class="reasons">مفتوحة الآن <span class="num">${L.open}</span> من <span class="num">${L.max_positions}</span></div>
+  <div class="btns">${B([[2,'2'],[3,'3'],[4,'4'],[5,'5'],[6,'6']],L.max_positions,'max_positions')}</div>
+  ${L.max_positions>3?'<div class="reasons dn">⚠️ أكثر من 3 يعني مخاطرة أكبر في نفس الوقت: لو هبط السوق كله قد تُضرب كل الصفقات معاً.</div>':''}</div>
+ <div class="ev"><b>🤖 صفقات الوكيل الجديدة يومياً</b><div class="reasons">اليوم <span class="num">${L.agent_today}</span> من <span class="num">${L.agent_max_day||'∞'}</span></div>
+  <div class="btns">${B([[3,'3'],[5,'5'],[10,'10'],[0,'بلا حد']],L.agent_max_day,'agent_max_day')}</div></div>
+ <div class="reasons">📨 توصيات القناة اليوم <span class="num">${L.tg_today}</span> من <span class="num">${L.tg_max_day}</span> — تُغيّر من بطاقة 📨 توصيات تيليجرام.</div>`+
+ info(`<b>كم صفقة يفتح يومياً؟</b><br>• لا يوجد عدد ثابت: يفتح الوكيل عندما تظهر فرصة تنجح في كل الفلاتر، وقد يمر يوم كامل بلا صفقة.<br>• الحد الحقيقي هو <b>عدد الصفقات المفتوحة معاً</b>: عندما يمتلئ ينتظر إغلاق واحدة.<br>• ويتوقف لبقية اليوم إذا خسر 3% أو 3 صفقات متتالية (🧱 جدار المخاطرة).<br>• التغيير يعمل فوراً، ويمكن تغييره أيضاً من البوت بزر 🚦 الحدود.`)}
 const info=(html,label='ⓘ ما معنى هذا؟')=>`<details class="info"><summary>${label}</summary><div>${html}</div></details>`;
 const EXIT={guard:'🛡️ حارس الأرباح',giveback:'📉 إرجاع الربح',breakeven:'💰 تعادل بعد ربح جزئي',exchange_target:'هدف المنصة',stop:'وقف الخسارة',trailing:'الوقف المتحرك',target:'الهدف',timeout:'انتهاء المدة',kill:'مفتاح الطوارئ',regime:'تغيّر حالة السوق',exchange_stop:'وقف المنصة'};
 let mChart,mSeries;
@@ -637,7 +648,7 @@ async function loadChart(){const s=$('sym').value;if(!s||!cs)return;try{const d=
 let LOADED_VER=null;
 function hardRefresh(){$('rfb').classList.add('spin');setTimeout(()=>location.reload(),250)}
 function render(s){S=s;for(const[f,a]of[[renderWhy,s],[renderStrip,s],[renderHealth,s.health],[renderSafe,s],[renderEvMini,s],[renderCal,(s.perf||{}).daily]])try{f(a)}catch(e){console.log(e)}if(s.strategy_names)Object.assign(STR,s.strategy_names);try{renderGate(s)}catch(e){console.log(e)}if(s.version){if(LOADED_VER===null)LOADED_VER=s.version;else if(s.version!==LOADED_VER)$('upd').style.display='block'}try{renderPerf(s)}catch(e){console.log(e)}
- for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[s=>{if(!BOT_BUSY&&document.activeElement?.id!=='bott')renderBot()},s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
+ for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[s=>{if(!BOT_BUSY&&document.activeElement?.id!=='bott')renderBot()},s],[renderLim,s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
  try{renderGhosts(s)}catch(e){console.log(e)}$('ver').textContent=s.version||'—';
  $('mode').textContent=s.mode.toUpperCase();$('mode').className='pill '+(s.mode==='live'?'w':'on');
  $('run').textContent=s.frozen?'مُجمَّد':s.running?'يعمل':'متوقف';$('run').className='pill '+(s.frozen?'off':s.running?'on':'w');

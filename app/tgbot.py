@@ -49,7 +49,7 @@ MAIN = kb([["📊 الحالة", "📂 الصفقات"],
            ["📨⏸️ إيقاف القناة", "📨▶️ تشغيل القناة"],
            ["🎯 المخاطرة", "🛑 أغلق الكل"],
            ["🧾 التدقيق", "💾 نسخة احتياطية"],
-           ["❓ مساعدة"]])
+           ["🚦 الحدود", "❓ مساعدة"]])
 
 
 class Bot:
@@ -154,10 +154,10 @@ class Bot:
     # ------------------------------------------------------------- الاستقبال
     async def loop(self):
         await asyncio.sleep(15)
-        if self.bound and not self.cfg.get("kb_v2"):  # مرة واحدة بعد التحديث: إظهار الأزرار
+        if self.bound and not self.cfg.get("kb_v3"):  # مرة واحدة بعد التحديث: إظهار الأزرار
             try:
-                await self.send("✨ أزرار جديدة بالأسفل 👇: 🧾 التدقيق و💾 نسخة احتياطية.", markup=MAIN)
-                self.cfg["kb_v1"] = self.cfg["kb_v2"] = True
+                await self.send("✨ زر جديد بالأسفل 👇: 🚦 الحدود — لتغيير عدد الصفقات المفتوحة معاً.", markup=MAIN)
+                self.cfg["kb_v1"] = self.cfg["kb_v2"] = self.cfg["kb_v3"] = True
                 _save(self.cfg)
             except Exception as e:
                 log.warning(f"kb announce: {e}")

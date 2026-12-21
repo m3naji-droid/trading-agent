@@ -105,6 +105,7 @@ class Agent:
         self.precision = Precision()
         self.autopsy = Autopsy()
         self.exit_audit = ExitAudit()
+        self.apply_limits()
         self.tg = TelegramSignals()
         self.tg.on_message = self.on_tg_message
         self._btc_mtf = 0
@@ -643,6 +644,10 @@ class Agent:
     async def _open_position(self, sym, ctx, sig, conf, feats, why, slots, cn=None, cmult=1.0, cnote="", meta=None):
         if sym in self._pend_entries():
             return  # ينتظر دخولاً أذكى على نفس العملة
+        lim = self.limits()
+        if lim["agent_max_day"] and self._agent_today() >= lim["agent_max_day"]:
+            self._throttled("agent_day_cap", 3600, f"🚦 بلغ الوكيل حده اليومي ({lim['agent_max_day']} صفقات جديدة اليوم) — يستأنف غداً")
+            return
         if len(self.broker.positions) + len(self._pend_entries()) >= settings.max_open_positions:
             return
         price = self.prices.get(sym, sig.entry)
@@ -735,6 +740,7 @@ class Agent:
             memory.log_event(f"❌ فشل فتح {sym}: {e}", "warn")
             return
         side_ar = "شراء" if sig.side == "long" else "بيع"
+        self._agent_count()
         memory.log_event(
             f"📈 فتح {side_ar} {sym} ({market} x{pos['leverage']}) | {STRATEGY_AR[sig.strategy]} | "
             f"ثقة {conf:.0%} | مخاطرة {sz['risk_pct']:.1%} | الأسباب: {'، '.join(sig.reasons[:4])}", "trade")
@@ -1208,6 +1214,43 @@ class Agent:
 
 
 
+
+    # ================================================================ 🚦 حدود الصفقات (قابلة للتغيير من اللوحة والبوت)
+    MAX_POS_CHOICES = (2, 3, 4, 5, 6)
+
+    def limits(self):
+        return {"max_positions": int(memory.kv_get("max_positions", 3) or 3),
+                "agent_max_day": int(memory.kv_get("agent_max_day", 0) or 0)}  # 0 = بلا حد يومي
+
+    def apply_limits(self):
+        settings.max_open_positions = self.limits()["max_positions"]
+
+    def set_limits(self, max_positions=None, agent_max_day=None):
+        msg = []
+        if max_positions is not None:
+            v = int(max_positions)
+            if v not in self.MAX_POS_CHOICES:
+                raise ValueError("القيم المسموحة: " + "، ".join(map(str, self.MAX_POS_CHOICES)))
+            memory.kv_set("max_positions", v)
+            msg.append(f"أقصى صفقات مفتوحة معاً = {v}")
+        if agent_max_day is not None:
+            v = max(0, min(50, int(agent_max_day)))
+            memory.kv_set("agent_max_day", v)
+            msg.append(f"صفقات الوكيل اليومية = {v if v else 'بلا حد'}")
+        self.apply_limits()
+        if msg:
+            memory.log_event("🚦 حدود الصفقات: " + " · ".join(msg))
+        return self.limits()
+
+    def _agent_today(self):
+        day = datetime.now(performance.LOCAL_TZ).strftime("%Y-%m-%d")
+        st = memory.kv_get("agent_day", {}) or {}
+        return st.get("n", 0) if st.get("d") == day else 0
+
+    def _agent_count(self):
+        day = datetime.now(performance.LOCAL_TZ).strftime("%Y-%m-%d")
+        memory.kv_set("agent_day", {"d": day, "n": self._agent_today() + 1})
+
     # ================================================================ 💾 النسخة الاحتياطية + 🧾 التدقيق
     def hidden_cost(self):
         """تكلفة خفية تعلّمها الوكيل من التدقيق (نسبة من قيمة الصفقة لكل اتجاه): تجعل فلتر التكاليف أشد."""
@@ -1430,6 +1473,18 @@ class Agent:
                 return "القيم المسموحة: 0.5 أو 1 أو 2"
             self.tg.set(risk=v / 100)
             return f"🎯 مخاطرة كل توصية الآن {v:g}% (~{self.equity * v / 100:.2f}$ لو ضُرب الوقف)"
+        if t in ("الحدود", "حدود", "limits"):
+            lm = self.limits()
+            return (f"🚦 الحدود الآن:\n• أقصى صفقات مفتوحة معاً: {lm['max_positions']}\n"
+                    f"• صفقات الوكيل الجديدة يومياً: {lm['agent_max_day'] or 'بلا حد'} (اليوم {self._agent_today()})\n"
+                    f"• توصيات القناة يومياً: {int(self.tg.cfg.get('max_day') or 5)} (اليوم {self._tg_today()[1]})\n\nاختر أقصى صفقات مفتوحة معاً:",
+                    tgbot.kb([[f"🚦 مفتوحة {v}" for v in self.MAX_POS_CHOICES], ["🔙 القائمة"]]))
+        if t.startswith("مفتوحه "):
+            try:
+                self.set_limits(max_positions=int(t.split()[-1]))
+            except Exception as e:
+                return f"⚠️ {e}"
+            return f"🚦 أقصى صفقات مفتوحة معاً الآن: {settings.max_open_positions}"
         if t in ("التقرير", "تقرير", "report"):
             return self.bot_channel_report()
         if t in ("الملخص", "ملخص", "brief"):
@@ -1509,11 +1564,15 @@ class Agent:
         up = sum(self._upnl(p)[0] for p in self.broker.positions.values())
         mode = {"live": "💰 حقيقي", "testnet": "🎓 تجريبي", "paper": "🧪 محاكاة"}.get(self.mode, self.mode)
         tgc = self.tg.cfg
+        lm = self.limits()
+        lim_txt = (f"\n🚦 الحدود: مفتوحة {len(self.broker.positions)}/{lm['max_positions']} · "
+                   f"الوكيل اليوم {self._agent_today()}/{lm['agent_max_day'] or '∞'} · "
+                   f"القناة اليوم {self._tg_today()[1]}/{int(self.tg.cfg.get('max_day') or 5)}")
         return (f"{self._state_line()}\n{mode} · الرصيد {self.equity:,.2f}$\n"
                 f"اليوم: صفقات مغلقة {len(cl)} · صافي {sum(p for _, p in cl):+.2f}$\n"
                 f"مفتوحة: {len(self.broker.positions)} · ربح/خسارة الآن {up:+.2f}$\n"
                 f"📨 القناة: {'🟢 تنفيذ' if tgc.get('enabled') and not tgc.get('paused') else '⚪ تتبع فقط'}"
-                f"{' — ' + tgc['paused'] if tgc.get('paused') else ''}")
+                f"{' — ' + tgc['paused'] if tgc.get('paused') else ''}" + lim_txt)
 
     def bot_positions(self):
         if not self.broker.positions:
@@ -2047,6 +2106,7 @@ class Agent:
                         memory.log_event(f"❌ فشل فتح {sym} (دخول أذكى): {e}", "warn")
                         continue
                     pos["risk_usd"] = pos["qty"] * abs(pos["entry"] - pos["stop"])
+                    self._agent_count()
                     save = abs(w["price"] - pos["entry"]) / w["price"]
                     side_ar = "شراء" if w["side"] == "long" else "بيع"
                     memory.log_event(f"📈 فتح {side_ar} {sym} ({pos['market']} x{pos['leverage']}) | {STRATEGY_AR[pos['strategy']]} | "
@@ -2259,7 +2319,7 @@ class Agent:
         if self.data_stale():
             return "📡 بيانات الأسعار متأخرة — لا صفقات جديدة"
         if len(self.broker.positions) >= settings.max_open_positions:
-            return "الحد الأقصى للصفقات المفتوحة"
+            return f"🚦 الحد العام للصفقات المفتوحة ممتلئ ({settings.max_open_positions}) — يمكنك رفعه من الإعدادات ← حدود الصفقات"
         lim = self._tg_limits(from_pending)
         if lim:
             return lim
@@ -3002,6 +3062,9 @@ class Agent:
             "tg": self.tg_summary(),
             "bot": tgbot.BOT.summary(),
             "audit": memory.kv_get(f"audit_last_{self.mode}"),
+            "limits": {**self.limits(), "open": len(self.broker.positions) if self.broker else 0,
+                       "agent_today": self._agent_today(), "tg_today": self._tg_today()[1],
+                       "tg_max_day": int(self.tg.cfg.get("max_day") or 5), "tg_max_open": int(self.tg.cfg.get("max_open") or 3)},
             "entry": {"on": self.smart_entry_on(), "pending": [{"sym": k, "pref": v["pref"], "price": v["price"], "exp": v["exp"],
                                                                 "side": v["side"]} for k, v in self._pend_entries().items()],
                       "lab": entrylab.summary(memory.kv_get(f"entry_lab_{self.mode}", []) or [])},
