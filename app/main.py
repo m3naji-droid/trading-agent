@@ -256,9 +256,9 @@ async def maint(req: Request):
 
 
 @app.get("/api/close_preview")
-async def close_preview(req: Request, id: str):
+async def close_preview(req: Request, id: str, frac: float = 1.0):
     auth(req)
-    v = await agent.close_preview(id)
+    v = await agent.close_preview(id, 1.0 if frac >= 0.99 else 0.5)
     if not v:
         raise HTTPException(404, "الصفقة لم تعد مفتوحة")
     return {**v, "text": agent.preview_text(v)}
@@ -269,10 +269,26 @@ async def close_pos(req: Request):
     """🔒 إغلاق يدوي لصفقة واحدة بسعر السوق."""
     auth(req)
     b = await req.json()
+    if float(b.get("frac", 1.0)) < 0.99:
+        v, err = await agent.manual_partial(str(b.get("id", "")), 0.5)
+        if err:
+            raise HTTPException(400, err)
+        return {"ok": True, "net": v["net"], "partial": True}
     v = await agent.manual_close(str(b.get("id", "")))
     if not v:
         raise HTTPException(404, "الصفقة لم تعد مفتوحة")
     return {"ok": True, "net": v["net"]}
+
+
+@app.post("/api/breakeven")
+async def breakeven(req: Request):
+    """🛡️ نقل الوقف لسعر الدخول يدوياً."""
+    auth(req)
+    b = await req.json()
+    err = await agent.manual_breakeven(str(b.get("id", "")))
+    if err:
+        raise HTTPException(400, err)
+    return {"ok": True}
 
 
 @app.post("/api/limits")

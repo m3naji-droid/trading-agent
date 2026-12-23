@@ -1217,8 +1217,8 @@ class Agent:
 
 
     # ================================================================ 🔒 إغلاق يدوي مع حسبة واضحة
-    async def close_preview(self, pid):
-        """ماذا ستحصل لو أغلقت الآن؟ الربح/الخسارة بعد العمولات والتمويل والانزلاق المتوقع."""
+    async def close_preview(self, pid, frac=1.0):
+        """ماذا ستحصل لو أغلقت الآن (كلها أو جزءاً)؟ الربح/الخسارة بعد العمولات والتمويل والانزلاق المتوقع."""
         pos = self.broker.positions.get(pid) if self.broker else None
         if not pos:
             return None
@@ -1238,19 +1238,23 @@ class Agent:
                 funding = await self.broker.funding_since(pos)
             except Exception:
                 funding = 0.0
+        if frac < 1.0:  # جزء فقط: حصته من الحركة والعمولات (أرباح الأجزاء السابقة والتمويل تبقى للباقي)
+            move, exit_fee, entry_fee, slip, realized, funding = move * frac, exit_fee * frac, entry_fee * frac, slip * frac, 0.0, 0.0
         net = move - exit_fee - entry_fee - slip + realized + funding
-        margin = pos["qty"] * pos["entry"] / max(1, pos["leverage"])
+        margin = pos["qty"] * pos["entry"] / max(1, pos["leverage"]) * frac
         return {"id": pid, "symbol": sym, "side": pos["side"], "market": pos["market"], "leverage": pos["leverage"],
                 "entry": pos["entry"], "price": price, "qty": pos["qty"], "move": move, "exit_fee": exit_fee,
                 "entry_fee": entry_fee, "slip": slip, "realized": realized, "funding": funding, "net": net,
                 "pct_margin": net / margin if margin else 0.0, "pct_equity": net / self.equity if self.equity else 0.0,
                 "r": net / pos["risk_usd"] if pos.get("risk_usd") else 0.0, "telegram": pos.get("strategy") == "telegram",
-                "strategy_ar": STRATEGY_AR.get(pos["strategy"], pos["strategy"])}
+                "strategy_ar": STRATEGY_AR.get(pos["strategy"], pos["strategy"]), "frac": frac,
+                "can_be": (price - pos["entry"]) * d > 0 and (pos["stop"] - pos["entry"]) * d < 0}
 
     @staticmethod
     def preview_text(v):
         sg = lambda x: f"{x:+.2f}$"
-        L = [f"{'🟢 شراء' if v['side'] == 'long' else '🔴 بيع'} {v['symbol'].split('/')[0]} · {v['strategy_ar']}",
+        L = [f"{'🟢 شراء' if v['side'] == 'long' else '🔴 بيع'} {v['symbol'].split('/')[0]} · {v['strategy_ar']}"
+             + (f" · ✂️ إغلاق {v['frac']:.0%} فقط" if v.get("frac", 1) < 1 else ""),
              f"الدخول {v['entry']:.6g} ← الآن {v['price']:.6g}", "",
              f"حركة السعر: {sg(v['move'])}"]
         if abs(v["realized"]) >= 0.005:
@@ -1258,11 +1262,50 @@ class Agent:
         L.append(f"عمولة الدخول: {-v['entry_fee']:+.2f}$")
         L.append(f"عمولة الخروج: {-v['exit_fee']:+.2f}$")
         L.append(f"انزلاق سعري متوقع: {-v['slip']:+.2f}$")
-        if v["market"] == "futures":
+        if v["market"] == "futures" and v.get("frac", 1) >= 1:
             L.append(f"رسوم التمويل حتى الآن: {sg(v['funding'])}")
         L += ["──────────", f"{'✅ الصافي' if v['net'] >= 0 else '🔻 الصافي'}: {sg(v['net'])} "
               f"({v['r']:+.2f}R · {v['pct_equity'] * 100:+.2f}% من المحفظة)"]
         return "\n".join(L)
+
+    async def manual_partial(self, pid, frac=0.5):
+        """✂️ إغلاق جزء من الصفقة والباقي يكمل بنفس الوقف والهدف."""
+        pos = self.broker.positions.get(pid) if self.broker else None
+        if not pos:
+            return None, "الصفقة لم تعد مفتوحة"
+        v = await self.close_preview(pid, frac)
+        try:
+            res = await self.broker.close_partial(pos, v["price"], frac)
+        except Exception as e:
+            return None, f"تعذّر الإغلاق الجزئي: {str(e)[:120]}"
+        if not res:
+            return None, "الكمية صغيرة: نصفها أقل من الحد الأدنى لأوامر Binance (~5$) — استخدم الإغلاق الكامل"
+        pos["realized"] = pos.get("realized", 0.0) + res[1]
+        pos["partial"] = True
+        self.broker._save()
+        memory.log_event(f"✂️ إغلاق يدوي لـ {frac:.0%} من {pos['symbol']}: {res[1]:+.2f}$ — الباقي يكمل بنفس الوقف والهدف", "trade")
+        return {**v, "net": res[1]}, None
+
+    async def manual_breakeven(self, pid):
+        """🛡️ نقل الوقف لسعر الدخول يدوياً (فقط إذا كان السعر فوق الدخول)."""
+        pos = self.broker.positions.get(pid) if self.broker else None
+        if not pos:
+            return "الصفقة لم تعد مفتوحة"
+        d = 1 if pos["side"] == "long" else -1
+        price = self.prices.get(pos["symbol"], pos["entry"])
+        try:
+            price = float((await self.spot.fetch_ticker(pos["symbol"]))["last"])
+        except Exception:
+            pass
+        if (pos["stop"] - pos["entry"]) * d >= 0:
+            return "الصفقة بلا خسارة أصلاً (الوقف على الدخول أو أفضل)"
+        if (price - pos["entry"]) * d <= price * 0.001:
+            return f"السعر الآن ({price:.6g}) {'تحت' if d == 1 else 'فوق'} سعر الدخول أو قريب جداً منه — نقل الوقف الآن يُغلقها فوراً"
+        await self.broker.update_stop(pos, pos["entry"])
+        (pos.get("meta") or {})["tg_be"] = True
+        self.broker._save()
+        memory.log_event(f"🛡️ يدوياً: وقف {pos['symbol']} نُقل لسعر الدخول {pos['entry']:.6g} — صارت بلا خسارة", "trade")
+        return None
 
     async def manual_close(self, pid):
         pos = self.broker.positions.get(pid) if self.broker else None
@@ -1495,7 +1538,7 @@ class Agent:
             bases = [x["symbol"].split("/")[0] for x in self.broker.positions.values()]
             if not bases:
                 return txt
-            rows = [[f"🔒 أغلق {b}" for b in bases[i:i + 2]] for i in range(0, len(bases), 2)]
+            rows = [[f"🔒 أغلق {b}", f"✂️ نصف {b}", f"🛡️ دخول {b}"] for b in bases]
             return txt + "\n\n👇 لإغلاق صفقة اضغط زرها", tgbot.kb(rows + [["🔙 القائمة"]])
         if t in ("ايقاف", "stop", "توقف", "اوقف"):
             self.risk.freeze("⏸️ إيقاف من بوت تيليجرام", manual=True)
@@ -1562,6 +1605,22 @@ class Agent:
                 return "لا توجد صفقات مفتوحة."
             self._bot_confirm = {"act": "close_all", "exp": time.time() + 60}
             return (f"⚠️ سيُغلق {n} صفقات بسعر السوق الآن.\nاضغط «تأكيد» خلال دقيقة.", self.CONFIRM_KB)
+        if t.startswith("نصف "):
+            base = t.split()[-1].upper()
+            pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
+            if not pos:
+                return f"لا توجد صفقة مفتوحة على {base}."
+            v = await self.close_preview(pos["id"], 0.5)
+            self._bot_confirm = {"act": "half", "id": pos["id"], "exp": time.time() + 60}
+            return ("✂️ لو أغلقت النصف الآن:\n\n" + self.preview_text(v) + "\n\nالنصف الباقي يكمل بنفس الوقف والهدف.\nاضغط «تأكيد» خلال دقيقة.",
+                    self.CONFIRM_KB)
+        if t.startswith("دخول "):
+            base = t.split()[-1].upper()
+            pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
+            if not pos:
+                return f"لا توجد صفقة مفتوحة على {base}."
+            err = await self.manual_breakeven(pos["id"])
+            return f"⚠️ {err}" if err else f"🛡️ وقف {base} الآن على سعر الدخول {pos['entry']:.6g} — صارت بلا خسارة."
         if t.startswith("اغلق ") or t.startswith("اقفل ") or t.startswith("close "):
             base = t.split()[-1].upper().replace("/USDT", "").replace("USDT", "")
             pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
@@ -1582,6 +1641,9 @@ class Agent:
                 n += 1
             memory.log_event(f"🤖 أُغلقت {n} صفقات بأمر من بوت تيليجرام", "warn")
             return f"✅ أُغلقت {n} صفقات.\n(التداول الجديد مستمر — لإيقافه اكتب: إيقاف)"
+        if cf["act"] == "half":
+            v, err = await self.manual_partial(cf["id"], 0.5)
+            return f"⚠️ {err}" if err else f"✂️ أُغلق النصف: {v['net']:+.2f}$ — الباقي يكمل."
         if cf["act"] == "close":
             pos = self.broker.positions.get(cf["id"])
             if not pos:
