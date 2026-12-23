@@ -2007,8 +2007,40 @@ class Agent:
         s["open"] = sum(1 for p in self.broker.positions.values() if p.get("strategy") == "telegram") if self.broker else 0
         return s
 
+    async def tg_requeue_missed(self):
+        """مرة واحدة: توصيات اعتُبرت «فاتت» خلال آخر 48 ساعة (قبل الإصدار 43) => تُعاد كانتظار لعودة السعر."""
+        if memory.kv_get("tg_requeue_v43") or not self.tg.cfg.get("enabled") or not self.broker:
+            return
+        memory.kv_set("tg_requeue_v43", True)
+        bases = {s_.split("/")[0] for s_ in (getattr(self.spot, "markets", None) or {}) if s_.endswith("/USDT")} or \
+                {s_.split("/")[0] for s_ in self.universe}
+        lg = memory.kv_get("tg_log", []) or []
+        n = 0
+        for x in lg:
+            if x.get("status") != "skip" or "فاتت" not in (x.get("note") or "") or time.time() - (x.get("ts") or 0) > 48 * 3600:
+                continue
+            p = tgparse.parse(x.get("text") or "", bases)
+            if not tgparse.is_signal(p) or not p["stop"]:
+                continue
+            msg = {"id": x["id"], "ts": x["ts"], "text": x.get("text") or "", "reply_to": None, "status": "new", "note": ""}
+            if not hasattr(self, "_open_lock"):
+                self._open_lock = asyncio.Lock()
+            async with self._open_lock:
+                note = await self._tg_open(p, msg, allow_wait=bool(self.tg.cfg.get("limit_entry", True)))
+            if note:
+                continue
+            self._tg_mark(x["id"], msg["status"], msg["note"] + " (أُعيدت بعد التحديث)")
+            n += 1
+        if n:
+            memory.log_event(f"⏳ أُعيد فحص {n} توصية كانت «فاتت» — صارت تنتظر عودة السعر أو دخلت", "trade")
+
     async def tg_loop(self):
         await asyncio.sleep(20)
+        try:
+            await asyncio.sleep(40)  # بعد اتصال تيليجرام وتحميل الأسعار
+            await self.tg_requeue_missed()
+        except Exception as e:
+            log.warning(f"tg requeue: {e}")
         while True:
             try:
                 await self.tg.keepalive()
