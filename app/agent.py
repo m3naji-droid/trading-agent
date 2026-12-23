@@ -1215,6 +1215,64 @@ class Agent:
 
 
 
+
+    # ================================================================ 🔒 إغلاق يدوي مع حسبة واضحة
+    async def close_preview(self, pid):
+        """ماذا ستحصل لو أغلقت الآن؟ الربح/الخسارة بعد العمولات والتمويل والانزلاق المتوقع."""
+        pos = self.broker.positions.get(pid) if self.broker else None
+        if not pos:
+            return None
+        sym, d = pos["symbol"], (1 if pos["side"] == "long" else -1)
+        try:
+            price = float((await self.spot.fetch_ticker(sym))["last"])
+        except Exception:
+            price = self.prices.get(sym, pos["entry"])
+        move = (price - pos["entry"]) * pos["qty"] * d
+        exit_fee = pos["qty"] * price * fee_for(pos["market"])
+        entry_fee = float(pos.get("fees", pos["qty"] * pos["entry"] * fee_for(pos["market"])))
+        slip = pos["qty"] * price * settings.slippage
+        realized = float(pos.get("realized", 0.0))
+        funding = 0.0
+        if pos["market"] == "futures" and hasattr(self.broker, "funding_since"):
+            try:
+                funding = await self.broker.funding_since(pos)
+            except Exception:
+                funding = 0.0
+        net = move - exit_fee - entry_fee - slip + realized + funding
+        margin = pos["qty"] * pos["entry"] / max(1, pos["leverage"])
+        return {"id": pid, "symbol": sym, "side": pos["side"], "market": pos["market"], "leverage": pos["leverage"],
+                "entry": pos["entry"], "price": price, "qty": pos["qty"], "move": move, "exit_fee": exit_fee,
+                "entry_fee": entry_fee, "slip": slip, "realized": realized, "funding": funding, "net": net,
+                "pct_margin": net / margin if margin else 0.0, "pct_equity": net / self.equity if self.equity else 0.0,
+                "r": net / pos["risk_usd"] if pos.get("risk_usd") else 0.0, "telegram": pos.get("strategy") == "telegram",
+                "strategy_ar": STRATEGY_AR.get(pos["strategy"], pos["strategy"])}
+
+    @staticmethod
+    def preview_text(v):
+        sg = lambda x: f"{x:+.2f}$"
+        L = [f"{'🟢 شراء' if v['side'] == 'long' else '🔴 بيع'} {v['symbol'].split('/')[0]} · {v['strategy_ar']}",
+             f"الدخول {v['entry']:.6g} ← الآن {v['price']:.6g}", "",
+             f"حركة السعر: {sg(v['move'])}"]
+        if abs(v["realized"]) >= 0.005:
+            L.append(f"أرباح أجزاء بيعت سابقاً: {sg(v['realized'])}")
+        L.append(f"عمولة الدخول: {-v['entry_fee']:+.2f}$")
+        L.append(f"عمولة الخروج: {-v['exit_fee']:+.2f}$")
+        L.append(f"انزلاق سعري متوقع: {-v['slip']:+.2f}$")
+        if v["market"] == "futures":
+            L.append(f"رسوم التمويل حتى الآن: {sg(v['funding'])}")
+        L += ["──────────", f"{'✅ الصافي' if v['net'] >= 0 else '🔻 الصافي'}: {sg(v['net'])} "
+              f"({v['r']:+.2f}R · {v['pct_equity'] * 100:+.2f}% من المحفظة)"]
+        return "\n".join(L)
+
+    async def manual_close(self, pid):
+        pos = self.broker.positions.get(pid) if self.broker else None
+        if not pos:
+            return None
+        v = await self.close_preview(pid)
+        await self._close(pos, v["price"], "manual")
+        memory.log_event(f"🔒 إغلاق يدوي: {pos['symbol']} (الصافي المتوقع {v['net']:+.2f}$)", "warn")
+        return v
+
     # ================================================================ 🚦 حدود الصفقات (قابلة للتغيير من اللوحة والبوت)
     MAX_POS_CHOICES = (2, 3, 4, 5, 6)
 
@@ -1509,11 +1567,9 @@ class Agent:
             pos = next((x for x in self.broker.positions.values() if x["symbol"].split("/")[0] == base), None)
             if not pos:
                 return f"لا توجد صفقة مفتوحة على {base}."
-            px = self.prices.get(pos["symbol"], pos["entry"])
-            d = 1 if pos["side"] == "long" else -1
-            up = (px - pos["entry"]) * pos["qty"] * d + pos.get("realized", 0.0)
+            v = await self.close_preview(pos["id"])
             self._bot_confirm = {"act": "close", "id": pos["id"], "exp": time.time() + 60}
-            return (f"⚠️ إغلاق {base} الآن ({up:+.2f}$)؟\nاضغط «تأكيد» خلال دقيقة.", self.CONFIRM_KB)
+            return ("🔒 لو أغلقت الآن:\n\n" + self.preview_text(v) + "\n\nاضغط «تأكيد» خلال دقيقة.", self.CONFIRM_KB)
         return "لم أفهم 🤔 — اكتب «مساعدة» لقائمة الأوامر."
 
     CONFIRM_KB = {"keyboard": [[{"text": "✅ تأكيد"}, {"text": "❌ إلغاء"}]], "resize_keyboard": True, "is_persistent": True}
@@ -1585,8 +1641,19 @@ class Agent:
             out.append(f"{src} {'🟢' if pos['side'] == 'long' else '🔴'} {pos['symbol'].split('/')[0]} "
                        f"{'عقود x' + str(pos['leverage']) if pos['market'] == 'futures' else 'سبوت'}\n"
                        f"   {up:+.2f}$ ({r:+.2f}R) · دخول {pos['entry']:.6g} · الآن {px:.6g}\n"
-                       f"   وقف {pos['stop']:.6g} · هدف {pos['target']:.6g}")
+                       f"   وقف {pos['stop']:.6g} · هدف {pos['target']:.6g}" + self._tg_targets_line(pos))
         return "\n\n".join(out)
+
+    @staticmethod
+    def _tg_targets_line(pos):
+        m = pos.get("meta") or {}
+        tg = m.get("tg_targets") or []
+        if pos.get("strategy") != "telegram" or not tg:
+            return ""
+        long = pos["side"] == "long"
+        best = pos.get("best", pos["entry"])
+        marks = "".join("✅" if ((best >= t) if long else (best <= t)) else "⬜" for t in tg)
+        return f"\n   🎯 الأهداف: {marks} ({sum(1 for c in marks if c == '✅')}/{len(tg)})"
 
     def bot_channel_report(self):
         r = self.tg_report()
@@ -1749,7 +1816,9 @@ class Agent:
                           "parsed": m.get("tg_parsed"), "text": m.get("tg_text"), "hits": m.get("tg_hits", 0),
                           "ladder_n": m.get("tg_ladder_n", 1) if m.get("tg_ladder") else 0,
                           "ladder": (m.get("tg_ladder") or []) + [pz["target"]],
-                          "add_px": (m.get("tg_add") or {}).get("px"), "budget": m.get("tg_budget")})
+                          "add_px": (m.get("tg_add") or {}).get("px"), "budget": m.get("tg_budget"),
+                          "targets": m.get("tg_targets") or [], "best": pz.get("best", pz["entry"]),
+                          "sold": (m.get("tg_ladder") or [])[:m.get("tg_ladder_i", 0)], "be": bool(m.get("tg_be")), "id": pz["id"]})
         tracks = memory.kv_get("tg_tracks", []) or []
         paper = tgtrack.summary(tracks)
         tl = []

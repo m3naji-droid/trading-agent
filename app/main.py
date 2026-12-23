@@ -255,6 +255,26 @@ async def maint(req: Request):
     raise HTTPException(400, "أمر غير معروف")
 
 
+@app.get("/api/close_preview")
+async def close_preview(req: Request, id: str):
+    auth(req)
+    v = await agent.close_preview(id)
+    if not v:
+        raise HTTPException(404, "الصفقة لم تعد مفتوحة")
+    return {**v, "text": agent.preview_text(v)}
+
+
+@app.post("/api/close")
+async def close_pos(req: Request):
+    """🔒 إغلاق يدوي لصفقة واحدة بسعر السوق."""
+    auth(req)
+    b = await req.json()
+    v = await agent.manual_close(str(b.get("id", "")))
+    if not v:
+        raise HTTPException(404, "الصفقة لم تعد مفتوحة")
+    return {"ok": True, "net": v["net"]}
+
+
 @app.post("/api/limits")
 async def limits_ctl(req: Request):
     """🚦 حدود الصفقات: أقصى صفقات مفتوحة معاً + حد يومي لصفقات الوكيل."""
