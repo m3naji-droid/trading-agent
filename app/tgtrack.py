@@ -82,6 +82,8 @@ def _open(tr, price, ts):
         tr["hard"] = tr["stop"] - d * max(0.35 * risk, price * 0.01)
     # 📢 «طريقتهم»: بلا وقف، جني عند كل هدف، الخروج فقط حين تعلن القناة (أو وقف على الدخول إذا أعلنته)
     tr.update(w_state="open", w_rem=1.0, w_realized=0.0, w_hits=0, w_stop=None, w_mae=0.0, w_r=None, w_result=None)
+    # 🆕 القاعدة الجديدة (v2): الوقف للدخول فقط بعد ابتعاد السعر نصف مسافة الوقف
+    tr.update(n_state="open", n_rem=1.0, n_realized=0.0, n_hits=0, n_stop=tr["stop"], n_be=False, n_r=None, n_result=None)
 
 
 def _finish(tr, px, ts, result):
@@ -94,6 +96,45 @@ def _w_finish(tr, px, ts, result):
     d = 1 if tr["side"] == "long" else -1
     tr["w_r"] = tr["w_realized"] + tr["w_rem"] * (px - tr["entry"]) * d / tr["risk"]
     tr.update(w_state="done", w_result=result, w_rem=0.0, w_closed=ts)
+
+
+def _n_finish(tr, px, ts, result):
+    d = 1 if tr["side"] == "long" else -1
+    tr["n_r"] = tr["n_realized"] + tr["n_rem"] * (px - tr["entry"]) * d / tr["risk"]
+    tr.update(n_state="done", n_result=result, n_rem=0.0, n_closed=ts)
+
+
+def _n_step(tr, h, l, cl, t, tfs):
+    d = 1 if tr["side"] == "long" else -1
+    n = len(tr["targets"])
+    R = tr["risk"]
+    fav, adv = (h, l) if d == 1 else (l, h)
+    if tfs and not tr["n_be"] and tr["n_hits"] < 2:  # وقف القناة بإغلاق الشمعة (+ وقف الطوارئ)
+        if (adv - tr["hard"]) * d <= 0:
+            return _n_finish(tr, tr["hard"], t, "stopped")
+        if int(t + BAR) % tfs == 0 and (cl - tr["stop"]) * d < 0:
+            return _n_finish(tr, cl, t, "stopped")
+    elif (adv - tr["n_stop"]) * d <= 0:
+        res = "stopped" if tr["n_hits"] == 0 and not tr["n_be"] else ("be" if abs(tr["n_stop"] - tr["entry"]) < 1e-12 else "trail")
+        return _n_finish(tr, tr["n_stop"], t, res)
+    better = lambda a, b: max(a, b) if d == 1 else min(a, b)
+    while tr["n_hits"] < n and (fav - tr["targets"][tr["n_hits"]]) * d >= 0:
+        tr["n_realized"] += (tr["targets"][tr["n_hits"]] - tr["entry"]) * d / R / n
+        tr["n_rem"] -= 1 / n
+        tr["n_hits"] += 1
+        k = tr["n_hits"]
+        if tr["n_be"]:
+            tr["n_stop"] = better(tr["n_stop"], tr["entry"] if k == 1 else better(tr["entry"], tr["targets"][k - 2]))
+        elif k >= 2:
+            tr["n_stop"] = better(tr["n_stop"], tr["entry"] - d * 0.5 * R)
+    if not tr["n_be"] and (fav - tr["entry"]) * d >= 0.5 * R:
+        tr["n_be"] = True
+        tr["n_stop"] = better(tr["n_stop"], tr["entry"])
+    if tr["n_hits"] >= n:
+        tr["n_rem"] = 0.0
+        _n_finish(tr, tr["targets"][-1], t, "tp_all")
+    elif t - (tr["opened"] or tr["ts"]) > LIFE_MAX:
+        _n_finish(tr, cl, t, "expired")
 
 
 def channel_event(tr, kind, price, ts):
@@ -126,7 +167,7 @@ def _w_step(tr, h, l, cl, t):
 
 
 def active(tr):
-    return tr["state"] != "done" or tr.get("w_state") == "open"
+    return tr["state"] != "done" or tr.get("w_state") == "open" or tr.get("n_state") == "open"
 
 
 def step(tr, candles, now=None):
@@ -161,6 +202,8 @@ def step(tr, candles, now=None):
                 continue
         if tr.get("w_state") == "open":
             _w_step(tr, h, l, cl, t)
+        if tr.get("n_state") == "open":
+            _n_step(tr, h, l, cl, t, tfs)
         if tr["state"] != "open":
             continue
         # ---- طريقتنا (بوقف)
@@ -191,6 +234,23 @@ def step(tr, candles, now=None):
         elif t - (tr["opened"] or tr["ts"]) > LIFE_MAX:
             _finish(tr, cl, t, "expired")
     return tr
+
+
+def n_live_r(tr, price):
+    if tr.get("n_state") != "open":
+        return tr.get("n_r")
+    d = 1 if tr["side"] == "long" else -1
+    return tr["n_realized"] + tr["n_rem"] * (price - tr["entry"]) * d / tr["risk"]
+
+
+def _rules(entered):
+    """مقارنة القاعدة القديمة (الوقف للدخول بعد الهدف الأول) بالجديدة على نفس التوصيات التي انتهت بالقاعدتين."""
+    both = [t for t in entered if t.get("state") == "done" and t.get("r") is not None
+            and t.get("n_state") == "done" and t.get("n_r") is not None]
+    nn = [t for t in entered if t.get("n_state") == "done" and t.get("n_r") is not None]
+    return {"n": len(both), "old_sum": sum(t["r"] for t in both), "new_sum": sum(t["n_r"] for t in both),
+            "new_n": len(nn), "new_wins": sum(1 for t in nn if t["n_r"] > 0), "new_all_sum": sum(t["n_r"] for t in nn),
+            "open": sum(1 for t in entered if t.get("n_state") == "open")}
 
 
 def w_live_r(tr, price):
@@ -258,6 +318,7 @@ def summary(tracks):
             "false_list": [{"id": t["id"], "sym": t["sym"], "claim": t["claim"], "hits": t["hits"]} for t in false_c[:10]],
             "silent_losses": len(silent),
             "their": _their(entered),
+            "rules": _rules(entered),
             "op": opinion_stats(tracks),
             "stop_announced": sum(1 for t in tracks if t.get("claim") == -1)}
 

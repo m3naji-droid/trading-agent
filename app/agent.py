@@ -1001,8 +1001,8 @@ class Agent:
         pos["best"] = max(pos["best"], p) if long else min(pos["best"], p)
         gain = (pos["best"] - pos["entry"]) if long else (pos["entry"] - pos["best"])
         g = {**{"trail": 1.5, "be": 1.0, "pg": 2.0, "pg_sig": 2.0, "tp1": 2.0, "gb": 1.0}, **(pos.get("genome") or {})}
-        if pos.get("strategy") == "telegram" and (pos.get("meta") or {}).get("tg_ladder"):
-            await self._tg_ladder(pos, p)  # 🎯 جزء عند كل هدف من أهداف القناة
+        if pos.get("strategy") == "telegram" and ((pos.get("meta") or {}).get("tg_ladder") or (pos.get("meta") or {}).get("tg_rule") == 2):
+            await self._tg_ladder(pos, p)  # 🎯 جزء عند كل هدف من أهداف القناة + نقل الوقف بذكاء
         # 💰 جني ربح جزئي (لحظي)
         if exits.tp1_on(g) and not pos.get("partial") and risk and ((p - pos["entry"]) if long else (pos["entry"] - p)) >= g["tp1"] * risk:
             if await self._partial(pos, p, g["tp1"]):
@@ -1604,6 +1604,9 @@ class Agent:
             if P["reach"]:
                 lines.append("   وصلت للهدف 1: " + f"{P['reach'][0]}/{P['entered']}" +
                              (f" · الهدف 2: {P['reach'][1]}/{P['entered']}" if len(P["reach"]) > 1 else ""))
+            RU = P.get("rules") or {}
+            if RU.get("n"):
+                lines.append(f"🆕 القاعدة الجديدة للوقف {RU['new_sum']:+.2f}R مقابل القديمة {RU['old_sum']:+.2f}R (على {RU['n']} توصية)")
             W = P.get("their") or {}
             if W.get("both_n"):
                 lines.append(f"⚖️ بالوقف {W['ours_sum']:+.2f}R مقابل طريقتهم {W['theirs_sum']:+.2f}R (أعمق تراجع لهم {W['worst_mae']:.2f}R)")
@@ -1755,6 +1758,8 @@ class Agent:
             tl.append({k_: t.get(k_) for k_ in ("id", "ts", "sym", "side", "state", "result", "hits", "touched", "claim", "parsed", "entry")}
                       | {"op": t.get("op"), "op_why": t.get("op_why"), "n_t": len(t.get("targets") or []), "r": tgtrack.live_r(t, px) if px and t.get("entry") else t.get("r"),
                          "w_r": tgtrack.w_live_r(t, px) if px and t.get("entry") else t.get("w_r"), "w_state": t.get("w_state"),
+                         "n_r": tgtrack.n_live_r(t, px) if px and t.get("entry") and t.get("n_state") else t.get("n_r"),
+                         "n_state": t.get("n_state"),
                          "w_res_ar": tgtrack.W_RES_AR.get(t.get("w_result"), ""), "w_mae": t.get("w_mae"),
                          "res_ar": tgtrack.RES_AR.get(t.get("result"), "")})
         pend = [{k_: w[k_] for k_ in ("sym", "side", "pref", "t1", "stop", "created", "exp")} | {"price": self.prices.get(w["sym"])}
@@ -1803,8 +1808,9 @@ class Agent:
         for pos in list(self.broker.positions.values()) if self.broker else []:
             m = pos.get("meta") or {}
             soft, tf = m.get("tg_soft"), m.get("tg_tf")
-            if pos.get("strategy") != "telegram" or not soft or not tf or pos.get("partial"):
-                continue
+            d_ = 1 if pos.get("side") == "long" else -1
+            if pos.get("strategy") != "telegram" or not soft or not tf or (pos["stop"] - soft) * d_ >= 0:
+                continue  # الوقف على المنصة صار أعلى من وقف القناة: لا حاجة لمراقبة الإغلاق
             sec = self.TF_SEC.get(tf, 14400)
             last_close = int(time.time() // sec) * sec  # آخر حدّ شمعة (توقيت UTC كما في Binance)
             if m.get("tg_chk", 0) >= last_close or time.time() - last_close < 20 or last_close <= pos["opened"] - sec:
@@ -2196,7 +2202,64 @@ class Agent:
         memory.kv_set("tg_pending", keep)
 
     # ---------------------------------------------------------------- 🎯 جني الأرباح المتدرج
+    async def _tg_raise(self, pos, new_stop):
+        long = pos["side"] == "long"
+        if (new_stop > pos["stop"]) if long else (new_stop < pos["stop"]):
+            await self.broker.update_stop(pos, new_stop)
+            return True
+        return False
+
     async def _tg_ladder(self, pos, p):
+        """v2 (القاعدة الجديدة): لا يُنقل الوقف للدخول بعد الهدف الأول. ينتقل للدخول فقط عندما يبتعد السعر
+        نصف مسافة الوقف، وبعد الهدف الثاني يُخفّض الخسارة الممكنة للنصف. الصفقات القديمة تبقى على قاعدتها."""
+        m = pos.get("meta") or {}
+        if m.get("tg_rule") != 2:
+            return await self._tg_ladder_v1(pos, p)
+        long = pos["side"] == "long"
+        d = 1 if long else -1
+        ref = m.get("tg_soft") or pos["init_stop"]
+        R0 = abs(pos["entry"] - ref) or 1e-12
+        sym = pos["symbol"].split("/")[0]
+        if not m.get("tg_be") and (p - pos["entry"]) * d >= 0.5 * R0:
+            m["tg_be"] = True
+            if await self._tg_raise(pos, pos["entry"]):
+                memory.log_event(f"🛡️ {pos['symbol']}: صعدت الصفقة نصف مسافة الوقف — الوقف الآن على سعر الدخول (لا خسارة بعد الآن)", "trade")
+                notify.send(f"🛡️ {sym}: الصفقة صارت بلا خسارة", f"الوقف نُقل لسعر الدخول {pos['entry']:.6g}.", tags=["shield"])
+        levels, i = m.get("tg_ladder") or [], m.get("tg_ladder_i", 0)
+        if i >= len(levels):
+            return
+        lvl = levels[i]
+        if not ((p >= lvl) if long else (p <= lvl)):
+            return
+        m["tg_ladder_i"] = i + 1
+        left = m.get("tg_ladder_n", len(levels) + 1) - i
+        try:
+            res = await self.broker.close_partial(pos, p, 1.0 / left)
+        except Exception as e:
+            res = None
+            memory.log_event(f"⚠️ تعذّر جني الربح عند الهدف {i + 1} في {pos['symbol']}: {e}", "warn")
+        if res:
+            pos["realized"] = pos.get("realized", 0.0) + res[1]
+        else:
+            m["tg_ladder_i"] = len(levels)
+        pos["partial"] = True
+        m["tg_hits"] = i + 1
+        if m.get("tg_be"):
+            ns = pos["entry"] if i == 0 else (max(pos["entry"], levels[i - 1]) if long else min(pos["entry"], levels[i - 1]))
+            how = "يتبع الأهداف"
+        elif i >= 1:
+            ns = pos["entry"] - d * 0.5 * R0
+            how = "الخسارة الممكنة خُفّضت للنصف"
+        else:
+            ns, how = None, "الوقف باقٍ مكانه (يُعطى للصفقة مساحة)"
+        if ns is not None:
+            await self._tg_raise(pos, ns)
+        memory.log_event(f"🎯 {pos['symbol']}: تحقق الهدف {i + 1}" + (f" — أُغلق جزء ({res[1]:+.2f}$)" if res else "") +
+                         f" · {how} · الوقف {pos['stop']:.6g}", "trade")
+        if res:
+            notify.send(f"🎯 {sym}: الهدف {i + 1} ✅ {res[1]:+.2f}$", f"أُغلق جزء من الصفقة · {how}.", tags=["dart"])
+
+    async def _tg_ladder_v1(self, pos, p):
         m = pos.get("meta") or {}
         levels, i = m.get("tg_ladder") or [], m.get("tg_ladder_i", 0)
         if i >= len(levels):
@@ -2422,13 +2485,13 @@ class Agent:
                 target = tgts[1]
         ch = (self.tg.cfg.get("channel") or {}).get("title", "القناة")
         tp1_r = (tgts[0] - price) * d / dist if len(tgts) >= 2 and not ladder else 9.9
-        genome = dict(GENOME_DEFAULT, be=99.0, gb=1.0, pg=2.0, tp1=tp1_r if tp1_r < 1.9 else 9.9)
+        genome = dict(GENOME_DEFAULT, be=99.0, gb=1.0, pg=2.0, tp1=9.9)  # جني الأرباح ونقل الوقف: قاعدة القناة v2
         pos = {"symbol": sym, "market": market, "side": side, "qty": sz["qty"], "leverage": sz["leverage"],
                "stop": stop, "init_stop": stop, "target": target, "atr": dist, "strategy": "telegram", "regime": "TG",
                "features": [], "reasons": [f"📨 {ch}", tgparse.describe(p)], "risk_usd": sz["risk_usd"], "conf": 0.6,
                "genome": genome, "council": None, "meme": meme,
                "meta": {"tg_msg": msg["id"], "tg_targets": tgts, "tg_soft": soft, "tg_tf": p.get("stop_tf"),
-                        "tg_ladder": ladder, "tg_ladder_n": len(ladder) + 1, "tg_ladder_i": 0, "tg_hits": 0,
+                        "tg_ladder": ladder, "tg_ladder_n": len(ladder) + 1, "tg_ladder_i": 0, "tg_hits": 0, "tg_rule": 2,
                         "tg_budget": budget, "tg_init_usd": sz["notional"],
                         "tg_add": {"px": e2, "usd": sz["notional"], "exp": time.time() + 72 * 3600} if e2 else None,
                         "tg_text": (msg.get("text") or "")[:600], "tg_parsed": tgparse.describe(p), "tg_ch": ch}}
