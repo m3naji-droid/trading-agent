@@ -188,8 +188,8 @@ def step(tr, candles, now=None):
             tr["touched"] = tr.get("touched", 0) + 1
         if tr["state"] == "wait":
             lo, hi = tr["entries"][0], tr["entries"][-1]
-            if (fav - tr["targets"][0]) * d >= 0 and ((adv - hi) * d > 0 if d == 1 else (adv - lo) * d > 0):
-                tr.update(state="done", result="missed", closed=t)  # انطلق للهدف دون أن يلمس منطقة الدخول
+            if (fav - tr["targets"][-1]) * d >= 0 and ((adv - hi) * d > 0 if d == 1 else (adv - lo) * d > 0):
+                tr.update(state="done", result="missed", closed=t)  # وصل لآخر هدف دون أن يعود لمنطقة الدخول
                 break
             if (l <= hi) if d == 1 else (h >= lo):
                 _open(tr, min(hi, o) if d == 1 else max(lo, o), t)
@@ -284,8 +284,8 @@ def _their(entered):
 
 
 RES_AR = {"tp_all": "حقق كل الأهداف", "stopped": "ضرب الوقف", "be": "خرج على الدخول بعد الهدف الأول",
-          "trail": "خرج بوقف متحرك بعد عدة أهداف", "expired": "انتهت مدته (14 يوم)", "missed": "انطلق دون دخول",
-          "no_fill": "لم يصل لمنطقة الدخول", "invalid": "غير منطقية", "incomplete": "ناقصة (بلا وقف/أهداف)",
+          "trail": "خرج بوقف متحرك بعد عدة أهداف", "expired": "انتهت مدته (14 يوم)", "missed": "وصل لآخر هدف دون عودة للدخول",
+          "no_fill": "لم يعد لمنطقة الدخول خلال 48 ساعة", "invalid": "غير منطقية", "incomplete": "ناقصة (بلا وقف/أهداف)",
           "unmatched": "السعر لا يطابق السوق"}
 
 

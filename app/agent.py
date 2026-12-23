@@ -1896,6 +1896,7 @@ class Agent:
 
     # ================================================================ 📨 توصيات تيليجرام
     TG_MAX_AGE = 180        # لا تُنفّذ توصية عمرها أكثر من 3 دقائق
+    TG_RETURN_H = 48        # انتظار عودة السعر لمنطقة الدخول إذا كان قد ارتفع لحظة النشر
     TG_CATCHUP_AGE = 300    # رسائل فاتت أثناء إعادة التشغيل: حتى 5 دقائق (ومنطقة الدخول تحمي من السعر الذي ابتعد)
     TG_ZONE_TOL = 0.015     # ابتعاد مسموح عن منطقة الدخول
 
@@ -1987,7 +1988,7 @@ class Agent:
                          "n_state": t.get("n_state"),
                          "w_res_ar": tgtrack.W_RES_AR.get(t.get("w_result"), ""), "w_mae": t.get("w_mae"),
                          "res_ar": tgtrack.RES_AR.get(t.get("result"), "")})
-        pend = [{k_: w[k_] for k_ in ("sym", "side", "pref", "t1", "stop", "created", "exp")} | {"price": self.prices.get(w["sym"])}
+        pend = [{k_: w[k_] for k_ in ("sym", "side", "pref", "t1", "stop", "created", "exp")} | {"price": self.prices.get(w["sym"]), "runaway": bool(w.get("runaway"))}
                 for w in memory.kv_get("tg_pending", []) or []]
         _, n_today = self._tg_today()
         cfg = self.tg.cfg
@@ -2406,9 +2407,9 @@ class Agent:
                 continue
             why = None
             if time.time() > w["exp"]:
-                why = f"انتهت مدة الانتظار ({self.TG_WAIT_H} ساعة) دون وصول السعر إلى {w['pref']:.6g}"
+                why = f"انتهت مدة الانتظار ({self.TG_RETURN_H if w.get('runaway') else self.TG_WAIT_H} ساعة) دون عودة السعر إلى {w['pref']:.6g}"
             elif (price - w["t1"]) * d >= 0:
-                why = "وصل السعر للهدف الأول قبل الدخول — فاتت"
+                why = "وصل السعر لآخر هدف — انتهت التوصية قبل الدخول" if w.get("runaway") else "وصل السعر للهدف الأول قبل الدخول — فاتت"
             elif (price - w["stop"]) * d <= 0:
                 why = "وصل السعر للوقف قبل الدخول — أُلغيت (وفّرنا خسارة)"
             elif (price - w["pref"]) * d <= 0:
@@ -2601,7 +2602,7 @@ class Agent:
         if n_today >= int(cfg.get("max_day") or 5):
             return f"🚦 بلغ الحد اليومي لتوصيات القناة ({int(cfg.get('max_day') or 5)} صفقات اليوم)"
         n_open = sum(1 for x in self.broker.positions.values() if x.get("strategy") == "telegram")
-        n_pend = 0 if from_pending else len(memory.kv_get("tg_pending", []) or [])
+        n_pend = 0 if from_pending else sum(1 for w in memory.kv_get("tg_pending", []) or [] if not w.get("runaway"))
         if n_open + n_pend >= int(cfg.get("max_open") or 3):
             return f"🚦 بلغ الحد الأقصى لصفقات القناة المفتوحة معاً ({int(cfg.get('max_open') or 3)})"
         return None
@@ -2639,6 +2640,28 @@ class Agent:
                 return f"السعر الحالي ({price:g}) عند مستوى الوقف أو تحته"
             stop = soft - d * max(0.35 * (price - soft) * d, price * 0.01)
         dist = (price - stop) * d
+        # ⏳ السعر ارتفع قليلاً عن منطقة الدخول (أو تجاوز الهدف الأول) لحظة النشر: لا نعتبرها فائتة —
+        #    ننتظر عودته إلى أعلى منطقة الدخول (حتى 48 ساعة) ثم ندخل بنفس شروط التوصية
+        if p["entries"] and not from_pending:
+            lo_, hi_ = min(p["entries"]), max(p["entries"])
+            edge = hi_ * (1 + self.TG_ZONE_TOL) if d == 1 else lo_ * (1 - self.TG_ZONE_TOL)
+            past_t1 = bool(p["targets"]) and (price - p["targets"][0]) * d > -price * 0.002
+            if (price - edge) * d > 0 or past_t1:
+                last_t = p["targets"][-1] if p["targets"] else None
+                if last_t is not None and (price - last_t) * d >= 0:
+                    return "السعر وصل لآخر هدف — انتهت التوصية قبل الدخول"
+                pend = memory.kv_get("tg_pending", []) or []
+                pend.append({"id": msg["id"], "msg": {k_: msg.get(k_) for k_ in ("id", "ts", "text", "reply_to")},
+                             "p": dict(p, entries=[x * k for x in p["entries"]], targets=[x * k for x in p["targets"]],
+                                       stop=(soft if soft else stop) * k),
+                             "sym": sym, "side": side, "pref": edge, "t1": last_t if last_t is not None else price + d * 10 * dist,
+                             "stop": soft if soft else stop, "created": time.time(), "exp": time.time() + self.TG_RETURN_H * 3600,
+                             "runaway": True})
+                memory.kv_set("tg_pending", pend)
+                msg.update(status="wait", note=f"⏳ السعر ({price:.6g}) {'فوق' if d == 1 else 'تحت'} منطقة الدخول الآن — ينتظر عودته إلى "
+                                               f"{edge:.6g} ويدخل تلقائياً (حتى {self.TG_RETURN_H} ساعة)")
+                memory.log_event(f"⏳ {sym}: {msg['note']}")
+                return None
         if dist <= price * 0.002:
             return f"السعر الحالي ({price:g}) تجاوز الوقف أو قريب جداً منه"
         if dist > price * 0.25:
