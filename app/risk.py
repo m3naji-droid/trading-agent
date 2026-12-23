@@ -3,7 +3,9 @@
 """
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+LOCAL_TZ = timezone(timedelta(hours=3))  # توقيت البحرين: كل حدود "اليوم" تبدأ منتصف ليلك
 
 from .config import settings
 from . import memory
@@ -89,7 +91,7 @@ class RiskManager:
     # --------------------------------------------------------------- الطوارئ
     def on_equity(self, equity) -> str | None:
         """يُستدعى كل دورة. يرجع سبب التجميد إذا لزم."""
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
         if today != self.day:
             self.day, self.day_start_equity, self.day_base = today, equity, equity
             if self.frozen and not self.manual_freeze:  # يوم جديد => استئناف تلقائي
@@ -103,7 +105,7 @@ class RiskManager:
         if dd >= settings.max_daily_drawdown:
             if not self.frozen or not self.frozen_reason.startswith("التراجع اليومي"):
                 return f"التراجع اليومي {dd:.1%} تجاوز الحد {settings.max_daily_drawdown:.0%}"
-        elif not self.frozen and dd >= WALL_DAILY:
+        elif not self.frozen and dd >= WALL_DAILY and memory.kv_get("wall_override") != today:
             self.freeze(f"🧱 خسارة اليوم {dd:.1%} بلغت حد الجدار {WALL_DAILY:.0%} — لا صفقات جديدة حتى الغد", manual=False)
             return "WALL"
         return None
@@ -126,7 +128,9 @@ class RiskManager:
         self.frozen, self.frozen_reason, self.manual_freeze = True, reason, manual
         self.save()
 
-    def unfreeze(self):
+    def unfreeze(self, user=False):
+        if user:  # قرارك أنت: جدار الـ3% لا يعيد التجميد لبقية اليوم
+            memory.kv_set("wall_override", datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"))
         if self.frozen_reason.startswith("🧱 التراجع الكلي") and self.last_equity:
             self.peak_equity = self.last_equity  # أذنت بالاستئناف: نقطة القمة تبدأ من الآن
         self.frozen, self.frozen_reason, self.manual_freeze = False, "", False

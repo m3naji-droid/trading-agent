@@ -566,7 +566,7 @@ async def control(req: Request):
     elif a == "kill":
         await agent.kill("ضغط زر الطوارئ من لوحة التحكم", manual=True)
     elif a == "resume":
-        agent.risk.unfreeze()
+        agent.risk.unfreeze(user=True)
         memory.log_event("🔓 رُفع التجميد يدوياً")
     elif a == "mode":
         m = body.get("mode")

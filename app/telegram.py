@@ -169,6 +169,30 @@ class TelegramSignals:
             pass
         self._handler_chat = None
         await self._watch()
+        await self.catch_up()
+
+    async def catch_up(self, window=300):
+        """بعد كل (إعادة) اتصال: رسائل نُشرت أثناء انقطاعنا (مثل تحديث السيرفر) تُعالج بدل أن تضيع."""
+        ch = self.cfg.get("channel")
+        if not ch or not self.client:
+            return
+        known = {m["id"] for m in self.msgs}
+        new = []
+        try:
+            async for m in self.client.iter_messages(ch["id"], limit=15):
+                ts = m.date.timestamp() if m.date else time.time()
+                if time.time() - ts > window:
+                    break
+                if m.id not in known:
+                    new.append(m)
+        except Exception as e:
+            log.warning(f"catch up: {e}")
+            return
+        for m in reversed(new):
+            w = self._wrap(m, live=True)
+            w["catchup"] = True
+            log.info(f"catch-up message {m.id}")
+            await self._dispatch(w)
 
     async def _watch(self):
         ch = self.cfg.get("channel")

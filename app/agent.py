@@ -19,6 +19,7 @@ import pandas as pd
 from .indicators import enrich
 from .regime import detect_regime, HIGH_RISK, TREND_UP, TREND_DOWN, LABELS_AR
 from . import smc as smc_mod
+from .risk import WALL_DAILY
 from .strategies import run_all, apply_orderflow, features, metrics, STRATEGY_AR, STRATEGIES, ORIGINAL, Signal, LAB, LAB_MIN_N, LAB_MIN_T
 from .cross import add_btc_link, add_rs, add_funding, rs_panel
 from .darwin import accepts
@@ -301,6 +302,10 @@ class Agent:
             self._eq_prev = None
             self._flows = 0.0
             memory.kv_set(f"flows_{self.mode}", 0.0)
+            if self._pend_entries():
+                memory.log_event(f"📉 أُلغيت {len(self._pe)} أوامر دخول أذكى منتظرة بسبب تبديل الحساب")
+            self._pe = {}
+            memory.kv_set("entry_pending", {})
             memory.log_event(f"🔁 بداية جديدة لحساب «{self.mode}»: نقطة البداية ${self.equity:,.2f} "
                              "(لا مقارنة مع قيمة الحساب السابق)")
         reason = self.risk.on_equity(self.equity)
@@ -718,7 +723,7 @@ class Agent:
         self._entry_lab_add(sym, sig, price, pref)
         if self.smart_entry_on() and conf < 0.72 and abs(price - pref) > price * 0.0005:
             pend = self._pend_entries()
-            pend[sym] = {"pos": pos, "pref": pref, "price": price, "created": time.time(),
+            pend[sym] = {"pos": pos, "pref": pref, "price": price, "created": time.time(), "mode": self.mode,
                          "exp": time.time() + entrylab.WAIT_BARS * 3600,
                          "run": price + d * entrylab.RUNAWAY * dist, "side": sig.side}
             memory.kv_set("entry_pending", pend)
@@ -1447,8 +1452,8 @@ class Agent:
             try:
                 loc = datetime.now(performance.LOCAL_TZ)
                 day = loc.strftime("%Y-%m-%d")
-                if loc.hour >= 3 and memory.kv_get("backup_day") != day and tgbot.BOT.bound:
-                    memory.kv_set("backup_day", day)
+                if loc.hour >= 3 and memory.kv_get("tg_backup_day") != day and tgbot.BOT.bound:
+                    memory.kv_set("tg_backup_day", day)
                     await self.send_backup()
                 await self.entry_lab_step()
                 if self.mode != "paper" and memory.kv_get(f"audit_day_{self.mode}") != day:
@@ -1629,11 +1634,12 @@ class Agent:
             return "⏸️ تم الإيقاف: لا صفقات جديدة (من الوكيل أو القناة).\nالصفقات المفتوحة تبقى محمية بوقفها.\nللاستئناف اكتب: تشغيل"
         if t in ("تشغيل", "start trading", "استئناف", "resume"):
             was = self.risk.frozen_reason if self.risk.frozen else ""
-            self.risk.unfreeze()
+            self.risk.unfreeze(user=True)
             self.running = True
             memory.kv_set("running", True)
             memory.log_event("▶️ استئناف التداول من بوت تيليجرام" + (f" (كان: {was})" if was else ""), "warn")
-            return "▶️ تم التشغيل." + (f"\nكان متوقفاً بسبب: {was}" if was else "")
+            return ("▶️ تم التشغيل." + (f"\nكان متوقفاً بسبب: {was}" if was else "") +
+                    ("\n(قرارك يُحترم لبقية اليوم: حد خسارة 3% لن يوقفه مجدداً اليوم — أما 6% فيغلق كل الصفقات دائماً)" if was.startswith("🧱 خسارة اليوم") else ""))
         if t in ("ايقاف القناه", "اوقف القناه"):
             self.tg.set(enabled=False)
             memory.log_event("📨 تنفيذ توصيات القناة: متوقف (من البوت)")
@@ -1776,8 +1782,12 @@ class Agent:
                 f"{' — ' + tgc['paused'] if tgc.get('paused') else ''}" + lim_txt)
 
     def bot_positions(self):
+        pend = self._pend_entries()
+        ptxt = ("\n\n⏳ تنتظر دخولاً أذكى:\n" + "\n".join(
+            f"   {k.split('/')[0]} {'شراء' if w['side'] == 'long' else 'بيع'} عند {w['pref']:.6g} (الآن ~{self.prices.get(k, w['price']):.6g})"
+            for k, w in pend.items())) if pend else ""
         if not self.broker.positions:
-            return "لا توجد صفقات مفتوحة."
+            return "لا توجد صفقات مفتوحة." + ptxt
         out = []
         for pos in self.broker.positions.values():
             up, px = self._upnl(pos)
@@ -1787,7 +1797,7 @@ class Agent:
                        f"{'عقود x' + str(pos['leverage']) if pos['market'] == 'futures' else 'سبوت'}\n"
                        f"   {up:+.2f}$ ({r:+.2f}R) · دخول {pos['entry']:.6g} · الآن {px:.6g}\n"
                        f"   وقف {pos['stop']:.6g} · هدف {pos['target']:.6g}" + self._tg_targets_line(pos))
-        return "\n\n".join(out)
+        return "\n\n".join(out) + ptxt
 
     @staticmethod
     def _tg_targets_line(pos):
@@ -1886,6 +1896,7 @@ class Agent:
 
     # ================================================================ 📨 توصيات تيليجرام
     TG_MAX_AGE = 180        # لا تُنفّذ توصية عمرها أكثر من 3 دقائق
+    TG_CATCHUP_AGE = 300    # رسائل فاتت أثناء إعادة التشغيل: حتى 5 دقائق (ومنطقة الدخول تحمي من السعر الذي ابتعد)
     TG_ZONE_TOL = 0.015     # ابتعاد مسموح عن منطقة الدخول
 
     def tg_trades(self):
@@ -2309,7 +2320,9 @@ class Agent:
             if not price:
                 continue
             why = None
-            if time.time() > w["exp"]:
+            if w.get("mode", self.mode) != self.mode:
+                why = "تبدّل الحساب (حقيقي/تجريبي) أثناء الانتظار"
+            elif time.time() > w["exp"]:
                 why = f"انتهت {entrylab.WAIT_BARS} ساعات دون ارتداد — فاتت"
             elif (price - w["run"]) * d >= 0:
                 why = "السعر هرب نحو الهدف دون ارتداد — فاتت"
@@ -2522,7 +2535,7 @@ class Agent:
             msg.update(status=status, note=note)
             memory.log_event(f"📨 توصية {msg['parsed'] or ''}: {note}")
 
-        if time.time() - msg["ts"] > self.TG_MAX_AGE:
+        if time.time() - msg["ts"] > (self.TG_CATCHUP_AGE if msg.get("catchup") else self.TG_MAX_AGE):
             return skip("رسالة قديمة — لا تُنفّذ", "skip_old")
         sig_like = tgparse.is_signal(p) and bool(p["stop"] or p["entries"])
         claim = None if sig_like else tgtrack.parse_claim(msg["text"])
@@ -3316,7 +3329,7 @@ class Agent:
             "mode": self.mode, "running": self.running, "status": self.status,
             "frozen": self.risk.frozen, "frozen_reason": self.risk.frozen_reason,
             "equity": self.equity, "day_start": self.risk.day_start_equity,
-            "daily_dd": self.risk.daily_dd(self.equity), "max_dd": settings.max_daily_drawdown,
+            "daily_dd": self.risk.daily_dd(self.equity), "max_dd": settings.max_daily_drawdown, "wall_dd": WALL_DAILY,
             "loss_streak": self.risk.loss_streak, "risk_now": self.risk.risk_pct(0.7),
             "max_leverage": settings.max_leverage, "market_risk_off": self.market_risk_off,
             "liq_stream": self.liq.connected, "pretrain": self.pretrain_status,

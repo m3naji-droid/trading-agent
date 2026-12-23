@@ -13,7 +13,7 @@ import sqlite3
 import tempfile
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import memory
 from .config import settings
@@ -75,8 +75,9 @@ def snapshot(dest):
 
 
 def maybe_daily_backup():
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if memory.kv_get("backup_day") == today or datetime.now(timezone.utc).hour < 2:
+    loc = datetime.now(timezone(timedelta(hours=3)))  # توقيت البحرين
+    today = loc.strftime("%Y-%m-%d")
+    if memory.kv_get("backup_day") == today or loc.hour < 5:
         return
     path = os.path.join(BACKUP_DIR, f"agent-{today}.db.gz")
     make_gz(path)
