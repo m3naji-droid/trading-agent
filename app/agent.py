@@ -15,6 +15,7 @@ from .config import settings
 from . import memory
 from .exchange import make_clients, build_universe, ohlcv_df, check_key_permissions, fut_symbol, build_memes, has_futures
 from . import notify, performance
+import pandas as pd
 from .indicators import enrich
 from .regime import detect_regime, HIGH_RISK, TREND_UP, TREND_DOWN, LABELS_AR
 from . import smc as smc_mod
@@ -36,7 +37,7 @@ from .autopsy import Autopsy, CATS as AUTOPSY_CATS, FIXES as AUTOPSY_FIXES
 from .positioning import Positioning
 from .exitaudit import ExitAudit, RULES as EXIT_RULES
 from .telegram import TelegramSignals
-from . import tgparse, tgtrack, tgbot, entrylab
+from . import tgparse, tgtrack, tgbot, entrylab, revguard
 from .darwin import DEFAULT as GENOME_DEFAULT
 from .config import fee_for
 from .macro import Rotation
@@ -1216,6 +1217,88 @@ class Agent:
 
 
 
+
+    # ================================================================ 🔮 حارس الانعكاس (على الورق)
+    async def revguard_step(self):
+        if not self.broker:
+            return
+        evs = memory.kv_get("revguard", []) or []
+        changed = False
+        # الفكرة 3: هل رجع السعر للدخول بعد الإشارة؟ (لو بعنا النصف، الباقي كان سيخرج على الدخول)
+        for e in evs:
+            if e["idea"] == "half" and e.get("in_profit") and e.get("benefit") is None and not e.get("crossed_entry"):
+                px = self.prices.get(e["sym"])
+                if px and (px - e["entry"]) * (1 if e["side"] == "long" else -1) <= 0:
+                    e["crossed_entry"] = True
+                    changed = True
+        hour = int(time.time() // 3600)
+        for pos in list(self.broker.positions.values()):
+            if not isinstance(pos.get("meta"), dict):
+                pos["meta"] = {}
+            m = pos["meta"]
+            if m.get("rg_h") == hour or time.time() - pos["opened"] < 3600:
+                continue
+            m["rg_h"] = hour
+            done = set(m.get("rg_done") or [])
+            if len(done) >= 3:
+                continue
+            sym, side = pos["symbol"], pos["side"]
+            try:
+                rows = await self.spot.fetch_ohlcv(sym, "1h", limit=80)
+                df = pd.DataFrame(rows[:-1], columns=["ts", "open", "high", "low", "close", "volume"])
+                df = enrich(df)
+            except Exception as e:
+                log.warning(f"revguard {sym}: {e}")
+                continue
+            a = self.analysis.get(sym) or {}
+            sigs = revguard.signals(df, side, pos["entry"], a.get("mtf"), getattr(self, "_btc_mtf", 0), sym == "BTC/USDT")
+            op, why = self._tg_opinion(sym, side)
+            if "rg_op0" not in m:
+                m["rg_op0"] = op
+            px = float(df["close"].iloc[-1]) if len(df) else self.prices.get(sym, pos["entry"])
+            fire = []
+            if revguard.strong(sigs):
+                fire += [k for k in ("full", "half") if k not in done]
+            if op == "against" and m.get("rg_op0") != "against" and "flip" not in done:
+                fire.append("flip")
+            for k in fire:
+                reasons = [t for _, t in sigs] if k != "flip" else (why or ["رأي الوكيل انقلب إلى يخالف"])
+                evs.append({"pos_id": pos["id"], "sym": sym, "side": side, "idea": k, "ts": time.time(), "price": px,
+                            "entry": pos["entry"], "qty": pos["qty"], "realized": pos.get("realized", 0.0),
+                            "risk_usd": pos.get("risk_usd"), "reasons": reasons[:4], "benefit": None,
+                            "in_profit": (px - pos["entry"]) * (1 if side == "long" else -1) > 0,
+                            "src": "telegram" if pos.get("strategy") == "telegram" else "agent"})
+                done.add(k)
+                changed = True
+                r_now = (px - pos["entry"]) * (1 if side == "long" else -1) * pos["qty"] / (pos.get("risk_usd") or 1e-9)
+                memory.log_event(f"🔮 على الورق — {pos['symbol']}: {revguard.IDEA_AR[k]} كان سيتدخل الآن ({r_now:+.2f}R): "
+                                 f"{'، '.join(reasons[:3])} (لا تغيير حقيقي)")
+            m["rg_done"] = list(done)
+        if changed:
+            memory.kv_set("revguard", evs[-400:])
+
+    def _revguard_close(self, pos, fill, pnl_total):
+        evs = memory.kv_get("revguard", []) or []
+        hit = False
+        for e in evs:
+            if e["pos_id"] == pos["id"] and e.get("benefit") is None:
+                e["benefit"] = revguard.evaluate(e, pos, fill, pnl_total)
+                e["actual_r"] = pnl_total / (pos.get("risk_usd") or 1e-9)
+                hit = True
+        if not hit:
+            return
+        memory.kv_set("revguard", evs)
+        sm = revguard.summary(evs)
+        told = set(memory.kv_get("revguard_told", []) or [])
+        for k, v in sm.items():
+            if v["proven"] and k not in told:
+                told.add(k)
+                memory.kv_set("revguard_told", list(told))
+                msg = (f"{revguard.IDEA_AR[k]} نجحت على الورق: على {v['n']} صفقة كان التدخل أفضل بمتوسط {v['avg']:+.2f}R "
+                       f"(وفّر في {v['saved']} وكلّف في {v['cost']}). أرسل لي إن أردت تفعيلها حقيقياً.")
+                memory.log_event("🔮 " + msg, "learn")
+                notify.send("🔮 حارس الانعكاس: فكرة نجحت", msg, priority=4, tags=["crystal_ball"])
+
     # ================================================================ 🔒 إغلاق يدوي مع حسبة واضحة
     async def close_preview(self, pid, frac=1.0):
         """ماذا ستحصل لو أغلقت الآن (كلها أو جزءاً)؟ الربح/الخسارة بعد العمولات والتمويل والانزلاق المتوقع."""
@@ -1918,6 +2001,10 @@ class Agent:
             try:
                 await self.tg.keepalive()
                 await self.tg_close_stops()
+                try:
+                    await self.revguard_step()
+                except Exception as e:
+                    log.warning(f"revguard: {e}")
                 await self.tg_track_step()
                 tr = self.tg_trades()
                 if len(tr) >= 10 and not self.tg.cfg.get("paused"):
@@ -2699,6 +2786,10 @@ class Agent:
         self._closed_ids.add(pos["id"])
         pnl += pos.get("realized", 0.0)  # + الربح الجزئي المحقق سابقاً
         self._closed_pnl += pnl
+        try:
+            self._revguard_close(pos, fill, pnl)
+        except Exception as e:
+            log.warning(f"revguard close: {e}")
         r = pnl / pos["risk_usd"] if pos.get("risk_usd") else 0
         tg_ = pos.get("strategy") == "telegram"  # توصيات القناة لا تدخل في تعلّم الوكيل (لها إحصاؤها الخاص)
         if not tg_:
@@ -3256,6 +3347,8 @@ class Agent:
             "tg": self.tg_summary(),
             "bot": tgbot.BOT.summary(),
             "audit": memory.kv_get(f"audit_last_{self.mode}"),
+            "revguard": {"sum": revguard.summary(memory.kv_get("revguard", []) or []),
+                         "recent": (memory.kv_get("revguard", []) or [])[-12:][::-1]},
             "limits": {**self.limits(), "open": len(self.broker.positions) if self.broker else 0,
                        "agent_today": self._agent_today(), "tg_today": self._tg_today()[1],
                        "tg_max_day": int(self.tg.cfg.get("max_day") or 5), "tg_max_open": int(self.tg.cfg.get("max_open") or 3)},

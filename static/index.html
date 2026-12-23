@@ -257,6 +257,7 @@ details.smd .sml{padding:0 4px;background:none;margin:4px 0 0}details.smd .sml d
 <!-- ======================= 🧠 العقل ======================= -->
 <section class="tab" id="t-brain">
   <div class="jump" id="j-brain"></div>
+  <div class="card" id="sec-rev" data-k="rev"><h2>🔮 حارس الانعكاس (على الورق)</h2><div id="rev"><div class="sk"></div></div></div>
   <div class="card" id="sec-prec" data-k="prec"><h2>🎯 أدوات الدقة</h2><div id="prec"><div class="sk"></div><div class="sk s2"></div></div></div>
   <div class="card" id="sec-autopsy" data-k="autopsy"><h2>🔬 تشريح الخسائر</h2><div id="autopsy"><div class="sk"></div><div class="sk s2"></div></div></div>
   <div class="card" id="sec-pt" data-k="pt"><h2>نبض التعلم</h2><div id="pt"><div class="sk"></div><div class="sk s2"></div></div></div>
@@ -546,6 +547,13 @@ async function closeAsk(id,frac=1){try{const v=await api('/api/close_preview?id=
 async function beAsk(id){if(!confirm('🛡️ نقل الوقف لسعر الدخول؟\n\nلن تخسر في هذه الصفقة بعدها، لكن أي رجوع للسعر إلى الدخول يُغلقها بلا ربح.'))return;
  try{await api('/api/breakeven',{method:'POST',body:JSON.stringify({id})});alert('🛡️ تم — الصفقة صارت بلا خسارة');await refresh();if(TAB==='tgt')loadTGT()}
  catch(e){if(e)alert('⚠️ '+(e.message||'تعذّر'))}}
+function renderRev(s){const R=s.revguard;if(!R||!$('rev'))return;
+ const IA={full:'1️⃣ خروج كامل عند اجتماع إشارات الانعكاس',flip:'2️⃣ خروج عند انقلاب رأي الوكيل',half:'3️⃣ بيع النصف (والباقي بلا خسارة إن كانت رابحة)'};
+ let h=`<div class="reasons">يراقب كل صفقة مفتوحة (من الوكيل والقناة) كل ساعة، ويسجّل متى <b>كان</b> سيتدخل لو توقع انعكاس السعر — ثم يقارن بما حدث فعلاً. <b>لا يغيّر أي صفقة حقيقية.</b> عندما تنجح فكرة (15 صفقة ومتوسط فائدة +0.05R على الأقل) يصلك تنبيه لتقرر تفعيلها.</div>`;
+ for(const k of ['full','flip','half']){const v=R.sum[k];h+=`<div class="ev"><div style="display:flex;justify-content:space-between;gap:8px"><b>${IA[k]}</b><span class="chip ${v.proven?'up':'mut'}">${v.proven?'✅ نجحت':`⏳ ${v.n}/15`}</span></div>
+  <div class="reasons">${v.n?`لو تدخّل: <b class="num ${v.avg>=0?'up':'dn'}">${v.avg>=0?'+':''}${f2(v.avg)}R</b> متوسط لكل صفقة · وفّر في <span class="num">${v.saved}</span> · كلّف (أخرجنا من صفقة أفضل) في <span class="num">${v.cost}</span>`:'لم تُغلق صفقة تدخّل فيها بعد'}${v.open?` · جارية الآن: ${v.open}`:''}</div></div>`}
+ if(R.recent.length)h+=`<details style="margin-top:6px"><summary>آخر التدخلات الافتراضية</summary>${R.recent.map(e=>`<div class="reasons">${e.src==='telegram'?'📨':'🤖'} <b>${e.sym.split('/')[0]}</b> · ${IA[e.idea].slice(0,2)} · ${ago(e.ts)} — ${(e.reasons||[]).join('، ')}${e.benefit!=null?` → <b class="num ${e.benefit>=0?'up':'dn'}">${e.benefit>=0?'+':''}${f2(e.benefit)}R</b>`:' → ⏳'}</div>`).join('')}</details>`;
+ $('rev').innerHTML=h}
 const info=(html,label='ⓘ ما معنى هذا؟')=>`<details class="info"><summary>${label}</summary><div>${html}</div></details>`;
 const EXIT={guard:'🛡️ حارس الأرباح',giveback:'📉 إرجاع الربح',breakeven:'💰 تعادل بعد ربح جزئي',exchange_target:'هدف المنصة',stop:'وقف الخسارة',trailing:'الوقف المتحرك',target:'الهدف',timeout:'انتهاء المدة',kill:'مفتاح الطوارئ',regime:'تغيّر حالة السوق',exchange_stop:'وقف المنصة'};
 let mChart,mSeries;
@@ -660,7 +668,7 @@ async function loadChart(){const s=$('sym').value;if(!s||!cs)return;try{const d=
 let LOADED_VER=null;
 function hardRefresh(){$('rfb').classList.add('spin');setTimeout(()=>location.reload(),250)}
 function render(s){S=s;for(const[f,a]of[[renderWhy,s],[renderStrip,s],[renderHealth,s.health],[renderSafe,s],[renderEvMini,s],[renderCal,(s.perf||{}).daily]])try{f(a)}catch(e){console.log(e)}if(s.strategy_names)Object.assign(STR,s.strategy_names);try{renderGate(s)}catch(e){console.log(e)}if(s.version){if(LOADED_VER===null)LOADED_VER=s.version;else if(s.version!==LOADED_VER)$('upd').style.display='block'}try{renderPerf(s)}catch(e){console.log(e)}
- for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[s=>{if(!BOT_BUSY&&document.activeElement?.id!=='bott')renderBot()},s],[renderLim,s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
+ for(const[f,a]of[[s=>{if(!BN_OPEN)renderBN()},s],[s=>{if(!TG_BUSY&&!document.activeElement?.id?.startsWith('tg'))renderTG()},s],[s=>{if(!BOT_BUSY&&document.activeElement?.id!=='bott')renderBot()},s],[renderLim,s],[renderRev,s],[renderMacro,s],[renderPrec,s.precision],[renderAutopsy,s.autopsy],[renderSmart,s.smart],[renderOnchain,s.onchain],[renderMC,(s.perf||{}).monte_carlo],[renderMaint,s],[renderExplorer,s.explorer],[renderMood,s.mood],[renderDarwin,s.darwin],[renderCouncil,s.council_stats]])try{f(a)}catch(e){console.log(e)}
  try{renderGhosts(s)}catch(e){console.log(e)}$('ver').textContent=s.version||'—';
  $('mode').textContent=s.mode.toUpperCase();$('mode').className='pill '+(s.mode==='live'?'w':'on');
  $('run').textContent=s.frozen?'مُجمَّد':s.running?'يعمل':'متوقف';$('run').className='pill '+(s.frozen?'off':s.running?'on':'w');
