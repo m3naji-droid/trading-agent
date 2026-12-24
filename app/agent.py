@@ -2061,6 +2061,44 @@ class Agent:
         if n:
             memory.log_event(f"⏳ أُعيد فحص {n} توصية كانت «فاتت» — صارت تنتظر عودة السعر أو دخلت", "trade")
 
+    async def tg_retry(self, mid):
+        """🔁 زر «حاول الدخول»: إعادة محاولة توصية لم يدخلها الوكيل (بنفس الحماية: الوقف، المنطقة، الحدود).
+        إن كان السعر فوق منطقة الدخول ينتظر عودته حتى 48 ساعة."""
+        m = next((x for x in self.tg.msgs if x["id"] == mid), None)
+        if not m:
+            lg = memory.kv_get("tg_log", []) or []
+            m = next((x for x in lg if x.get("id") == mid), None)
+        if not m:
+            return "skip", "الرسالة لم تعد موجودة في القائمة"
+        if any((p.get("meta") or {}).get("tg_msg") == mid for p in self.broker.positions.values()):
+            return "done", "هذه التوصية مفتوحة بالفعل"
+        if any(w.get("id") == mid for w in memory.kv_get("tg_pending", []) or []):
+            return "wait", "هذه التوصية تنتظر بالفعل"
+        p = tgparse.parse(m.get("text") or "", self._tg_bases())
+        if not tgparse.is_signal(p):
+            return "skip", "لم أفهمها كتوصية (عملة/اتجاه/أرقام ناقصة)"
+        if not p["stop"]:
+            return "skip", "🛡️ توصية بلا وقف خسارة — لا تُنفّذ (حماية ثابتة)"
+        if self.tg.cfg.get("paused"):
+            return "skip", f"التنفيذ موقوف تلقائياً: {self.tg.cfg['paused']}"
+        msg = {"id": mid, "ts": m.get("ts") or time.time(), "text": m.get("text") or "", "reply_to": m.get("reply_to"),
+               "status": "new", "note": "", "parsed": tgparse.describe(p)}
+        if not hasattr(self, "_open_lock"):
+            self._open_lock = asyncio.Lock()
+        async with self._open_lock:
+            note = await self._tg_open(p, msg, allow_wait=bool(self.tg.cfg.get("limit_entry", True)))
+        st, nt = (("skip", note) if note else (msg["status"], msg["note"]))
+        self._tg_mark(mid, st, nt + " (🔁 محاولة يدوية)")
+        for x in self.tg.msgs:
+            if x["id"] == mid and not x.get("parsed"):
+                x["parsed"] = msg["parsed"]
+        lg = memory.kv_get("tg_log", []) or []
+        if not any(x.get("id") == mid for x in lg):
+            lg.insert(0, {"id": mid, "ts": msg["ts"], "parsed": msg["parsed"], "status": st, "note": nt + " (🔁 محاولة يدوية)", "text": msg["text"]})
+            memory.kv_set("tg_log", lg[:300])
+        memory.log_event(f"🔁 محاولة دخول يدوية لتوصية {msg['parsed']}: {nt}")
+        return st, nt
+
     async def tg_recheck_unparsed(self):
         """مرة واحدة (v45): رسائل اعتُبرت «ليست توصية» خلال آخر 6 ساعات لأن عملتها على العقود فقط => تُعاد معالجتها."""
         if memory.kv_get("tg_recheck_v45"):

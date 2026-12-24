@@ -33,13 +33,13 @@ def parse_claim(text):
         return -1
     if not re.search(HIT_W, t) or not re.search(TGT_W, t):
         return None
-    if re.search(r"(جميع|كل)\s*(ال)?(أهداف|اهداف)|all\s*targets", t):
+    if re.search(r"(جميع|كل)\s*(ال)?(أهداف|اهداف)|all\s*targets|(الهدف|هدف)\s*(ال)?(اخير|أخير)|والاخير|والأخير|final\s*target|last\s*target", t):
         return 99
     best = None
     for m in re.finditer(rf"(?:{TGT_W})\s*(?:رقم\s*)?[:#\-]?\s*(\d{{1,2}})\b", t):
         best = max(best or 0, int(m.group(1)))
-    for w, n in ORD.items():
-        if re.search(rf"(?:{TGT_W})\s*{w}\b|{w}\s*(?:target)", t):
+    for w, n in ORD.items():  # أي رقم ترتيبي في الرسالة (الثالث والرابع والخامس => 5)
+        if re.search(rf"(?:^|[\s.،,و]){w}(?:$|[\s.،,!👑✅🔥🎯]|\b)", t):
             best = max(best or 0, n)
     if best is None and re.search(r"(الهدف|target|tp)\b", t):
         best = 1

@@ -406,6 +406,9 @@ async def tg_ctl(req: Request):
         if a == "refresh":
             await tg.load_recent()
             return {"ok": True}
+        if a == "retry":
+            st, note = await agent.tg_retry(int(b.get("id")))
+            return {"ok": True, "status": st, "note": note}
         if a == "logout":
             await tg.logout()
             memory.log_event("📨 فُصل حساب تيليجرام")
