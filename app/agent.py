@@ -792,7 +792,7 @@ class Agent:
         need = self._min_cost(sym, market)
         if sz["notional"] >= need:
             return market, sz
-        if market == "futures" and sig.side == "long" and sz["leverage"] == 1:
+        if market == "futures" and sig.side == "long" and sz["leverage"] == 1 and self._spot_has(sym):
             need_spot = self._min_cost(sym, "spot")
             if sz["notional"] >= need_spot:
                 return "spot", sz
