@@ -39,17 +39,18 @@ def _save(d):
 
 
 def kb(rows):
-    """أزرار ثابتة أسفل المحادثة (مكان لوحة المفاتيح)."""
-    return {"keyboard": [[{"text": t} for t in r] for r in rows], "resize_keyboard": True, "is_persistent": True}
+    """قائمة أزرار مخفية افتراضياً: تظهر بالضغط على أيقونة 🎛 بجانب خانة الكتابة، وتختفي بعد الاختيار."""
+    return {"keyboard": [[{"text": t} for t in r] for r in rows], "resize_keyboard": True,
+            "is_persistent": False, "one_time_keyboard": True, "input_field_placeholder": "اضغط 🎛 لإظهار الأزرار"}
 
 
-MAIN = kb([["📊 الحالة", "📂 الصفقات"],
-           ["📨 التقرير", "☀️ الملخص"],
-           ["⏸️ إيقاف", "▶️ تشغيل"],
-           ["📨⏸️ إيقاف القناة", "📨▶️ تشغيل القناة"],
-           ["🎯 المخاطرة", "🛑 أغلق الكل"],
-           ["🧾 التدقيق", "💾 نسخة احتياطية"],
-           ["🚦 الحدود", "❓ مساعدة"]])
+MAIN = kb([["📊 الحالة", "📂 الصفقات", "📨 التقرير"],
+           ["⏸️ إيقاف", "▶️ تشغيل", "☀️ الملخص"],
+           ["📨⏸️ إيقاف القناة", "📨▶️ تشغيل القناة", "🚦 الحدود"],
+           ["🎯 المخاطرة", "🧾 التدقيق", "💾 نسخة احتياطية"],
+           ["🛑 أغلق الكل", "❓ مساعدة"]])
+COMMANDS = [("status", "📊 الحالة"), ("positions", "📂 الصفقات"), ("report", "📨 تقرير القناة"),
+            ("brief", "☀️ الملخص"), ("limits", "🚦 الحدود"), ("menu", "🎛 إظهار كل الأزرار"), ("help", "❓ مساعدة")]
 
 
 class Bot:
@@ -154,10 +155,19 @@ class Bot:
     # ------------------------------------------------------------- الاستقبال
     async def loop(self):
         await asyncio.sleep(15)
-        if self.bound and not self.cfg.get("kb_v3"):  # مرة واحدة بعد التحديث: إظهار الأزرار
+        if self.cfg.get("token") and not self.cfg.get("cmds_v1"):  # زر ☰ Menu بجانب خانة الكتابة
             try:
-                await self.send("✨ زر جديد بالأسفل 👇: 🚦 الحدود — لتغيير عدد الصفقات المفتوحة معاً.", markup=MAIN)
-                self.cfg["kb_v1"] = self.cfg["kb_v2"] = self.cfg["kb_v3"] = True
+                await self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+                self.cfg["cmds_v1"] = True
+                _save(self.cfg)
+            except Exception as e:
+                log.warning(f"set commands: {e}")
+        if self.bound and not self.cfg.get("kb_v4"):  # مرة واحدة بعد التحديث: القائمة الجديدة المخفية
+            try:
+                await self.send("✨ القائمة صارت مخفية وأصغر:\n• تظهر بالضغط على أيقونة 🎛 (المربعات الأربعة) بجانب خانة الكتابة\n"
+                                "• وتختفي تلقائياً بعد الضغط على أي زر (أو اضغط 🎛 مرة أخرى لإخفائها)\n"
+                                "• وزر ☰ Menu يعرض الأوامر السريعة", markup=MAIN)
+                self.cfg["kb_v1"] = self.cfg["kb_v2"] = self.cfg["kb_v3"] = self.cfg["kb_v4"] = True
                 _save(self.cfg)
             except Exception as e:
                 log.warning(f"kb announce: {e}")

@@ -1643,7 +1643,7 @@ class Agent:
             return await self._bot_exec(cf)
         self._bot_confirm = None
         if t in ("الغاء", "رجوع", "القائمه", "cancel", "back", "menu"):
-            return "القائمة الرئيسية 👇"
+            return "🎛 الأزرار 👇"
         if t in ("مساعده", "help", "start", "الاوامر", "اوامر"):
             return self.HELP + "\n\n👇 أو اضغط الأزرار بالأسفل"
         if t in ("الحاله", "حاله", "status", "الرصيد", "رصيد"):
