@@ -266,9 +266,15 @@ class Agent:
             if not self._studying:
                 asyncio.create_task(self.study_all())
 
-        watch = sorted(set(self.universe) | {p["symbol"] for p in self.broker.positions.values()})
+        watch_all = set(self.universe) | {p["symbol"] for p in self.broker.positions.values()}
+        watch = sorted(x for x in watch_all if self._spot_has(x))
         tick = await self.spot.fetch_tickers(watch)
         self.prices = {s: float(t["last"]) for s, t in tick.items() if t.get("last")}
+        for x in watch_all - set(watch):  # عملات العقود فقط (لا توجد في Spot): سعرها من العقود
+            try:
+                self.prices[x] = float((await self.fut.fetch_ticker(fut_symbol(x)))["last"])
+            except Exception as e:
+                log.warning(f"futures-only price {x}: {e}")
         newest = max([float(t.get("timestamp") or 0) for t in tick.values()] or [0]) / 1000
         self._data_ts = newest if newest > 0 else time.time()
 
@@ -1223,6 +1229,27 @@ class Agent:
 
 
 
+
+    # ================================================================ عملات العقود فقط (غير موجودة في Spot)
+    def _spot_has(self, sym):
+        mk = getattr(self.spot, "markets", None)
+        return True if not mk else sym in mk
+
+    async def _ticker_px(self, sym):
+        """السعر من Spot إن وُجدت العملة فيه، وإلا من العقود (مثل SAFE)."""
+        t = await (self.spot.fetch_ticker(sym) if self._spot_has(sym) else self.fut.fetch_ticker(fut_symbol(sym)))
+        return float(t["last"])
+
+    async def _ohlcv(self, sym, tf, since=None, limit=100):
+        if self._spot_has(sym):
+            return await self.spot.fetch_ohlcv(sym, tf, since=since, limit=limit)
+        return await self.fut.fetch_ohlcv(fut_symbol(sym), tf, since=since, limit=limit)
+
+    def _tg_bases(self):
+        b = {s_.split("/")[0] for s_ in (getattr(self.spot, "markets", None) or {}) if s_.endswith("/USDT")}
+        b |= {s_.split("/")[0] for s_ in (getattr(self.fut, "markets", None) or {}) if s_.endswith("/USDT:USDT")}
+        return b or {s_.split("/")[0] for s_ in self.universe}
+
     # ================================================================ 🔮 حارس الانعكاس (على الورق)
     async def revguard_step(self):
         if not self.broker:
@@ -1249,7 +1276,7 @@ class Agent:
                 continue
             sym, side = pos["symbol"], pos["side"]
             try:
-                rows = await self.spot.fetch_ohlcv(sym, "1h", limit=80)
+                rows = await self._ohlcv(sym, "1h", limit=80)
                 df = pd.DataFrame(rows[:-1], columns=["ts", "open", "high", "low", "close", "volume"])
                 df = enrich(df)
             except Exception as e:
@@ -1312,7 +1339,7 @@ class Agent:
             return None
         sym, d = pos["symbol"], (1 if pos["side"] == "long" else -1)
         try:
-            price = float((await self.spot.fetch_ticker(sym))["last"])
+            price = await self._ticker_px(sym)
         except Exception:
             price = self.prices.get(sym, pos["entry"])
         move = (price - pos["entry"]) * pos["qty"] * d
@@ -1382,7 +1409,7 @@ class Agent:
         d = 1 if pos["side"] == "long" else -1
         price = self.prices.get(pos["symbol"], pos["entry"])
         try:
-            price = float((await self.spot.fetch_ticker(pos["symbol"]))["last"])
+            price = await self._ticker_px(pos["symbol"])
         except Exception:
             pass
         if (pos["stop"] - pos["entry"]) * d >= 0:
@@ -2012,8 +2039,7 @@ class Agent:
         if memory.kv_get("tg_requeue_v43") or not self.tg.cfg.get("enabled") or not self.broker:
             return
         memory.kv_set("tg_requeue_v43", True)
-        bases = {s_.split("/")[0] for s_ in (getattr(self.spot, "markets", None) or {}) if s_.endswith("/USDT")} or \
-                {s_.split("/")[0] for s_ in self.universe}
+        bases = self._tg_bases()
         lg = memory.kv_get("tg_log", []) or []
         n = 0
         for x in lg:
@@ -2034,11 +2060,40 @@ class Agent:
         if n:
             memory.log_event(f"⏳ أُعيد فحص {n} توصية كانت «فاتت» — صارت تنتظر عودة السعر أو دخلت", "trade")
 
+    async def tg_recheck_unparsed(self):
+        """مرة واحدة (v45): رسائل اعتُبرت «ليست توصية» خلال آخر 6 ساعات لأن عملتها على العقود فقط => تُعاد معالجتها."""
+        if memory.kv_get("tg_recheck_v45"):
+            return
+        memory.kv_set("tg_recheck_v45", True)
+        bases = self._tg_bases()
+        for m in list(self.tg.msgs):
+            if m.get("status") != "info" or m.get("note") != "ليست توصية" or time.time() - (m.get("ts") or 0) > 6 * 3600:
+                continue
+            p = tgparse.parse(m.get("text") or "", bases)
+            if not tgparse.is_signal(p):
+                continue
+            msg = dict(m, status="new", note="", catchup=True)
+            msg["parsed"] = tgparse.describe(p)
+            try:
+                await self._tg_track_add(msg, p)
+            except Exception:
+                pass
+            if not self.tg.cfg.get("enabled") or not p["stop"]:
+                continue
+            if not hasattr(self, "_open_lock"):
+                self._open_lock = asyncio.Lock()
+            async with self._open_lock:
+                note = await self._tg_open(p, msg, allow_wait=bool(self.tg.cfg.get("limit_entry", True)))
+            m.update(parsed=msg["parsed"], status=msg["status"] if not note else "skip", note=(note or msg["note"]) + " (أُعيدت بعد التحديث)")
+            memory.log_event(f"📨 أُعيدت معالجة توصية {msg['parsed']}: {m['note']}")
+        self.tg.persist()
+
     async def tg_loop(self):
         await asyncio.sleep(20)
         try:
             await asyncio.sleep(40)  # بعد اتصال تيليجرام وتحميل الأسعار
             await self.tg_requeue_missed()
+            await self.tg_recheck_unparsed()
         except Exception as e:
             log.warning(f"tg requeue: {e}")
         while True:
@@ -2078,7 +2133,7 @@ class Agent:
             if m.get("tg_chk", 0) >= last_close or time.time() - last_close < 20 or last_close <= pos["opened"] - sec:
                 continue
             try:
-                rows = await self.spot.fetch_ohlcv(pos["symbol"], tf, limit=3)
+                rows = await self._ohlcv(pos["symbol"], tf, limit=3)
             except Exception as e:
                 log.warning(f"tg close-stop ohlcv {pos['symbol']}: {e}")
                 continue
@@ -2124,7 +2179,7 @@ class Agent:
         if price:
             return price
         try:
-            return float((await self.spot.fetch_ticker(sym))["last"])
+            return await self._ticker_px(sym)
         except Exception:
             return None
 
@@ -2219,7 +2274,7 @@ class Agent:
                 continue
             n += 1
             try:
-                rows = await self.spot.fetch_ohlcv(f"{tr['sym']}/USDT", "5m", since=int(tr["last"]), limit=500)
+                rows = await self._ohlcv(f"{tr['sym']}/USDT", "5m", since=int(tr["last"]), limit=500)
             except Exception as e:
                 log.warning(f"tg track {tr['sym']}: {e}")
                 continue
@@ -2290,7 +2345,7 @@ class Agent:
                 self.broker._save()
                 continue
             try:
-                price = float((await self.spot.fetch_ticker(pos["symbol"]))["last"])
+                price = await self._ticker_px(pos["symbol"])
             except Exception:
                 price = self.prices.get(pos["symbol"])
             if not price or (price - ad["px"]) * d > 0:
@@ -2347,7 +2402,7 @@ class Agent:
         for sym, w in list(pend.items()):
             pos, d = w["pos"], (1 if w["side"] == "long" else -1)
             try:
-                price = float((await self.spot.fetch_ticker(sym))["last"])
+                price = await self._ticker_px(sym)
             except Exception:
                 price = self.prices.get(sym)
             if not price:
@@ -2401,7 +2456,7 @@ class Agent:
                 continue
             n += 1
             try:
-                bars = await self.spot.fetch_ohlcv(r["sym"], "1h", since=int(r["ts"] * 1000), limit=entrylab.LIFE_BARS + 2)
+                bars = await self._ohlcv(r["sym"], "1h", since=int(r["ts"] * 1000), limit=entrylab.LIFE_BARS + 2)
             except Exception:
                 continue
             bars = [b for b in bars if b[0] / 1000 >= r["ts"] - 60]
@@ -2431,7 +2486,7 @@ class Agent:
         for w in pend:
             sym, d = w["sym"], (1 if w["side"] == "long" else -1)
             try:
-                price = float((await self.spot.fetch_ticker(sym))["last"])  # سعر لحظي
+                price = await self._ticker_px(sym)  # سعر لحظي
             except Exception:
                 price = self.prices.get(sym)
             if not price:
@@ -2559,8 +2614,7 @@ class Agent:
     # ---------------------------------------------------------------- استقبال الرسائل
     async def _tg_handle(self, msg):
         """رسالة جديدة من القناة: توصية => تتبع افتراضي + تنفيذ بحماية ثابتة. متابعة => على صفقتها. ادعاء => يُقارن بالسوق."""
-        bases = {s.split("/")[0] for s in (getattr(self.spot, "markets", None) or {}) if s.endswith("/USDT")} or \
-                {s.split("/")[0] for s in self.universe}
+        bases = self._tg_bases()
         p = tgparse.parse(msg["text"], bases)
         msg["parsed"] = tgparse.describe(p) if (p["symbol"] or p["side"]) else None
 
@@ -2706,6 +2760,9 @@ class Agent:
         spot_only = (not has_futures(self.fut, sym)) or self.futures_empty() or meme or p.get("market") == "spot"
         if spot_only and side == "short":
             return "البيع على المكشوف يحتاج عقود (غير متاحة لهذه العملة/الحساب)"
+        if spot_only and not self._spot_has(sym):
+            return ("العملة متاحة على العقود فقط في Binance" + (" ورصيد العقود فارغ" if self.futures_empty() else
+                    " لكنها عملة ميم (الميم على سبوت فقط للحماية)" if meme else ""))
         if p["entries"]:
             lo, hi = min(p["entries"]), max(p["entries"])
             if (d == 1 and price > hi * (1 + self.TG_ZONE_TOL)) or (d == -1 and price < lo * (1 - self.TG_ZONE_TOL)):
@@ -3259,7 +3316,7 @@ class Agent:
                                          f"({mi['auc']:.2f}) — لن يؤثر على القرار حتى يتحسن", "learn")
                 for q in self.autopsy.due(3):
                     try:
-                        raw = await self.spot.fetch_ohlcv(q["symbol"], "15m", since=int(q["closed"] * 1000), limit=40)
+                        raw = await self._ohlcv(q["symbol"], "15m", since=int(q["closed"] * 1000), limit=40)
                         bars = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
                     except Exception:
                         bars = None
@@ -3269,7 +3326,7 @@ class Agent:
                                          f"{AUTOPSY_CATS[cat]}", "learn")
                 for q in self.exit_audit.due(4):
                     try:
-                        raw = await self.spot.fetch_ohlcv(q["symbol"], "15m", since=int(q["closed"] * 1000), limit=48)
+                        raw = await self._ohlcv(q["symbol"], "15m", since=int(q["closed"] * 1000), limit=48)
                         bars = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
                     except Exception:
                         bars = None

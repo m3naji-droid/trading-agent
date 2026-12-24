@@ -49,6 +49,9 @@ def find_symbol(t, bases):
             return b[:-4]
         if b in bases:
             return b
+    m = re.search(r"[#$]?\b([A-Z][A-Z0-9]{1,14})\s*/\s*USDT\b", up)  # صيغة صريحة «XXX/USDT»
+    if m and m.group(1) not in ("USDT", "USD", "USDC"):
+        return m.group(1)
     return None
 
 
