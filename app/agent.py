@@ -1432,7 +1432,7 @@ class Agent:
         return v
 
     # ================================================================ 🚦 حدود الصفقات (قابلة للتغيير من اللوحة والبوت)
-    MAX_POS_CHOICES = (2, 3, 4, 5, 6)
+    MAX_POS_CHOICES = (2, 3, 4, 5, 6, 8)
 
     def limits(self):
         return {"max_positions": int(memory.kv_get("max_positions", 3) or 3),
@@ -1695,7 +1695,8 @@ class Agent:
             return (f"🚦 الحدود الآن:\n• أقصى صفقات مفتوحة معاً: {lm['max_positions']}\n"
                     f"• صفقات الوكيل الجديدة يومياً: {lm['agent_max_day'] or 'بلا حد'} (اليوم {self._agent_today()})\n"
                     f"• توصيات القناة يومياً: {int(self.tg.cfg.get('max_day') or 5)} (اليوم {self._tg_today()[1]})\n\nاختر أقصى صفقات مفتوحة معاً:",
-                    tgbot.kb([[f"🚦 مفتوحة {v}" for v in self.MAX_POS_CHOICES], ["🔙 القائمة"]]))
+                    tgbot.kb([[f"🚦 مفتوحة {v}" for v in self.MAX_POS_CHOICES[:3]],
+                              [f"🚦 مفتوحة {v}" for v in self.MAX_POS_CHOICES[3:]], ["🔙 القائمة"]]))
         if t.startswith("مفتوحه "):
             try:
                 self.set_limits(max_positions=int(t.split()[-1]))
